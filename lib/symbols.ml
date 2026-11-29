@@ -13,6 +13,9 @@ type entry = { t : Types.t; attrs : identifier_attrs }
 
 let (symbol_table : (string, entry) Hashtbl.t) = Hashtbl.create 20
 
+(* Clear the table; used between compilations (tests, multi-file driver). *)
+let reset () = Hashtbl.reset symbol_table
+
 let modify k f =
   let v = Hashtbl.find symbol_table k in
   let v' = f v in

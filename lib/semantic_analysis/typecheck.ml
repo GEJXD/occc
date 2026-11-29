@@ -72,6 +72,13 @@ and typecheck_statement = function
       opt_typecheck typecheck_exp condition;
       opt_typecheck typecheck_exp post;
       typecheck_statement body
+  | Label (_, s) -> typecheck_statement s
+  | Goto _ -> ()
+  | Switch { condition; body; _ } ->
+      typecheck_exp condition;
+      typecheck_statement body
+  | Case _ | Default _ ->
+      failwith "Internal error: case/default label outside switch"
   | Null | Break _ | Continue _ -> ()
 
 and typecheck_local_decl = function
@@ -95,9 +102,12 @@ and typecheck_local_var_decl { name; init; storage_class } =
   | Some Static ->
       let vinit =
         match init with
-        | Some (Constant i) -> Symbols.Initial i
         | None -> Symbols.Initial 0
-        | Some _ -> failwith "non-constant initializer on local static variable"
+        | Some e -> (
+            match Const_eval.eval e with
+            | Some i -> Symbols.Initial i
+            | None ->
+                failwith "non-constant initializer on local static variable")
       in
       Symbols.add_static_var name ~t:Int ~init:vinit ~global:false
   | None ->
@@ -141,9 +151,13 @@ and typecheck_fn_decl { name; params; body; storage_class } =
 let typecheck_file_scope_var_decl { name; init; storage_class } =
   let current_init =
     match init with
-    | Some (Constant c) -> Symbols.Initial c
-    | None -> if storage_class = Some Extern then NoInitializer else Tentative
-    | Some _ -> failwith "File scope variable has non-constant initializer"
+    | None ->
+        if storage_class = Some Extern then Symbols.NoInitializer
+        else Symbols.Tentative
+    | Some e -> (
+        match Const_eval.eval e with
+        | Some c -> Symbols.Initial c
+        | None -> failwith "File scope variable has non-constant initializer")
   in
   let current_global = storage_class <> Some Static in
   let old_decl = Symbols.get_opt name in

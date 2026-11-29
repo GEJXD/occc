@@ -1,0 +1,11 @@
+(env
+ (dev
+  (flags
+   (:standard -warn-error -a)))
+ (release
+  (flags
+   (:standard -warn-error -a))))
+
+(test
+ (name test_occc)
+ (libraries occc ounit2 unix))

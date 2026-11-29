@@ -85,6 +85,20 @@ type statement =
       body : statement;
       id : string;
     }
+  | Label of string * statement (* <identifier> ":" <statement> *)
+  | Goto of string
+  | Case of exp * statement (* "case" <exp> ":" <statement> *)
+  | Default of statement (* "default" ":" <statement> *)
+  | Switch of {
+      condition : exp;
+      body : statement;
+      id : string;
+      (* filled by Label_loops: (case value, target label) pairs and the
+         optional default target; Case/Default nodes in the body are
+         rewritten to Label nodes *)
+      cases : (int * string) list;
+      default : string option;
+    }
   | Null (* a single semicolon, means do nothing *)
 [@@deriving show]
 

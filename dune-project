@@ -24,12 +24,8 @@
   (ocaml
    (>= 4.14.0))
   dune
-  bisect_ppx
   ppx_deriving
-  ppx_expect
-  ppx_inline_test
   cmdliner
-  camlp-streams
-  re))
+  (ounit2 :with-test)))
 
 ; See the complete stanza docs at https://dune.readthedocs.io/en/stable/dune-files.html#dune-project

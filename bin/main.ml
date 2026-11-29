@@ -11,90 +11,118 @@ let current_platform =
   if String.starts_with ~prefix:"linux" uname_output then Settings.Linux
   else Settings.OS_X
 
-let validate_extension filename =
-  let ext = Filename.extension filename in
-  if ext = ".c" || ext = ".h" then ()
-  else failwith "Expected C source file with .c or .h"
-
 let replace_extension filename new_extension =
-  let base = Filename.chop_extension filename in
-  base ^ new_extension
+  Filename.chop_extension filename ^ new_extension
+
+let safe_remove f = try Sys.remove f with Sys_error _ -> ()
 
 let run_command cmd args =
   if Sys.command (Filename.quote_command cmd args) <> 0 then
     failwith ("Command failed: " ^ cmd)
 
+(* Preprocess with gcc -E, keeping line markers so the lexer can report
+   diagnostics against the original source file. *)
 let preprocess src =
-  let _ = validate_extension src in
+  let ext = Filename.extension src in
+  if ext <> ".c" && ext <> ".h" then
+    failwith "Expected C source file with .c or .h";
   let output = replace_extension src ".i" in
-  let _ = run_command "gcc" [ "-E"; "-P"; src; "-o"; output ] in
+  run_command "gcc" [ "-E"; src; "-o"; output ];
   output
 
-let compile stage preprocess_src =
-  let _ = Compile.compile stage preprocess_src in
-  run_command "rm" [ preprocess_src ];
-  replace_extension preprocess_src ".s"
+let with_preprocessed src f =
+  let p = preprocess src in
+  Fun.protect ~finally:(fun () -> safe_remove p) (fun () -> f p)
 
-let assemble_and_link ?(cleanup = true) ?(link = true) src =
-  let link_option = if link then [] else [ "-c" ] in
-  let assembly_file = replace_extension src ".s" in
-  let output_file =
-    if link then Filename.chop_extension src else replace_extension src ".o"
-  in
-  let _ =
-    run_command "gcc" (link_option @ [ assembly_file; "-o"; output_file ])
-  in
-  (* cleanup .s files *)
-  if cleanup then run_command "rm" [ assembly_file ]
+(* Compile one source file to assembly; returns the .s path. *)
+let compile_file_to_asm ?dst src =
+  with_preprocessed src (fun p ->
+      Compile.compile Settings.Assembly p;
+      let produced = replace_extension p ".s" in
+      match dst with
+      | Some d when d <> produced ->
+          Sys.rename produced d;
+          d
+      | _ -> produced)
 
-let driver target debug stage src =
-  let _ =
-    Settings.platform := target;
-    Settings.debug := debug
+(* Compile one source file to an object file; returns the .o path. *)
+let compile_file_to_obj ?dst src =
+  let asm = compile_file_to_asm src in
+  let target =
+    match dst with Some d -> d | None -> replace_extension src ".o"
   in
-  let preprocessed_name = preprocess src in
-  let assembly_name = compile stage preprocessed_name in
+  run_command "gcc" [ "-c"; asm; "-o"; target ];
+  if not !Settings.debug then safe_remove asm;
+  target
+
+let error msg =
+  prerr_endline ("occc: error: " ^ msg);
+  exit 1
+
+let do_compile target debug opt_level no_regalloc stage output files =
+  Settings.platform := target;
+  Settings.debug := debug;
+  Settings.opt_level := opt_level;
+  Settings.regalloc := not no_regalloc;
+  if files = [] then failwith "no input files";
+  let single = List.length files = 1 in
   match stage with
   | Settings.Executable ->
-      assemble_and_link ~link:true ~cleanup:(not debug) assembly_name
+      let objs = List.map (fun src -> compile_file_to_obj src) files in
+      let exe = match output with Some o -> o | None -> "a.out" in
+      run_command "gcc" (objs @ [ "-o"; exe ]);
+      if not debug then List.iter safe_remove objs
   | Settings.Obj ->
-      assemble_and_link ~link:false ~cleanup:(not debug) assembly_name
-  | _ -> ()
+      List.iter
+        (fun src ->
+          let dst =
+            match output with Some o when single -> o | _ -> replace_extension src ".o"
+          in
+          ignore (compile_file_to_obj ~dst src))
+        files
+  | Settings.Assembly ->
+      List.iter
+        (fun src ->
+          let dst =
+            match output with Some o when single -> o | _ -> replace_extension src ".s"
+          in
+          ignore (compile_file_to_asm ~dst src))
+        files
+  | _ ->
+      (* lex / parse / validate / tacky / codegen: run the pipeline for its
+         dumps and side effects only *)
+      List.iter
+        (fun src -> with_preprocessed src (fun p -> Compile.compile stage p))
+        files
+
+let driver target debug opt_level no_regalloc stage output files =
+  try do_compile target debug opt_level no_regalloc stage output files with
+  | Lexer.LexError msg -> error msg
+  | Parser.ParserError msg -> error msg
+  | Failure msg -> error msg
+  | Sys_error msg -> error msg
 
 (* Command-line options *)
 let stage =
-  let lex =
-    let doc = "Run the lexer" in
-    (Settings.Lex, Arg.info [ "lex" ] ~doc)
-  in
-  let parse =
-    let doc = "Run the lexer and parser" in
-    (Settings.Parse, Arg.info [ "parse" ] ~doc)
-  in
+  let lex = (Settings.Lex, Arg.info [ "lex" ] ~doc:"Run the lexer") in
+  let parse = (Settings.Parse, Arg.info [ "parse" ] ~doc:"Run the lexer and parser") in
   let validate =
-    let doc = "Run the lexer, parser, and semantic analysis " in
-    (Settings.Validate, Arg.info [ "validate" ] ~doc)
+    (Settings.Validate, Arg.info [ "validate" ] ~doc:"Run through semantic analysis")
   in
   let tacky =
-    let doc = "Run the lexer, parser, and tacky generator" in
-    (Settings.Tacky, Arg.info [ "tacky" ] ~doc)
+    (Settings.Tacky, Arg.info [ "tacky" ] ~doc:"Run through TACKY generation")
   in
   let codegen =
-    let doc = "Run through code generation but stop before emitting assembly" in
-    (Settings.Codegen, Arg.info [ "codegen" ] ~doc)
+    ( Settings.Codegen,
+      Arg.info [ "codegen" ] ~doc:"Run through code generation (no assembly emit)" )
   in
   let assembly =
-    let doc = "Stop before assembling (keep .s file)" in
-    (Settings.Assembly, Arg.info [ "s"; "S" ] ~doc)
+    (Settings.Assembly, Arg.info [ "s"; "S" ] ~doc:"Stop before assembling (keep .s)")
   in
   let obj =
-    let doc = "Stop before invoking linker (keep .o file)" in
-    (Settings.Obj, Arg.info [ "c" ] ~doc)
+    (Settings.Obj, Arg.info [ "c" ] ~doc:"Stop before linking (keep .o)")
   in
-  Arg.(
-    value
-    & vflag Settings.Executable
-        [ lex; parse; validate; tacky; obj; codegen; assembly ])
+  Arg.(value & vflag Settings.Executable [ lex; parse; validate; tacky; obj; codegen; assembly ])
 
 let target =
   let doc = "Choose target platform" in
@@ -103,18 +131,33 @@ let target =
 
 let debug =
   let doc =
-    "Write out pre- and post-register-allocation assembly and DOT files of \
-     interference graphs."
+    "Write debug dumps: AST, TACKY, pre/post-register-allocation assembly and \
+     interference-graph DOT files."
   in
   Arg.(value & flag & info [ "d" ] ~doc)
 
-let src_file =
-  Arg.(required & pos 0 (some non_dir_file) None & info [] ~docv:"files")
+let opt_level =
+  let doc = "Optimization level: 0 (none) or 1 (TACKY optimizations)." in
+  Arg.(value & opt int 0 & info [ "O" ] ~docv:"LEVEL" ~doc)
+
+let no_regalloc =
+  let doc = "Disable register allocation (keep every value on the stack)." in
+  Arg.(value & flag & info [ "no-regalloc" ] ~doc)
+
+let output =
+  let doc = "Place the output into $(docv)." in
+  Arg.(value & opt (some string) None & info [ "o" ] ~docv:"FILE" ~doc)
+
+let src_files =
+  Arg.(value & pos_all non_dir_file [] & info [] ~docv:"FILES")
 
 let cmd =
   let doc = "A not-quite-C compiler" in
-  let info = Cmd.info "occc" ~doc in
-  Cmd.v info Term.(const driver $ target $ debug $ stage $ src_file)
+  let info = Cmd.info "occc" ~doc ~version:"0.2.0" in
+  Cmd.v info
+    Term.(
+      const driver $ target $ debug $ opt_level $ no_regalloc $ stage $ output
+      $ src_files)
 
 let main () = exit (Cmd.eval cmd)
 let () = main ()

@@ -31,6 +31,8 @@ support file scope declarations and multi-file compilation.
 - Branch Statements: `if (cond) stmts`, `if (cond) stmts else stmts`
 - Loops: `while (cond) stmts`, `do stmts while (cond)`, `for (init; cond; post) stmts`
 - Loop Control: `break`, `continue`
+- Jump Statements: `goto label`, labeled statements `label: stmt`
+- Switch Statements: `switch (cond) stmt`, `case <const-exp>: stmt`, `default: stmt` (with fallthrough)
 - Return: `return`
 
 ### Declaractions
@@ -39,7 +41,36 @@ support file scope declarations and multi-file compilation.
 
 ### unsupported features
 
-`goto` statement, `switch` statement, Floating-Points `struct`, Arrays, Pointers, Characters and Strings, Dynamic Memory Allocation etc.
+Floating-Points, `struct`, Arrays, Pointers, Characters and Strings, Dynamic Memory Allocation, comma-separated declarators (`int a, b;`), the comma operator, `sizeof`, casts, etc.
+
+### Literals
+
+Integer literals in decimal (`42`), hexadecimal (`0xFF`), and octal (`010`) form. Values are wrapped to 32-bit `int` width.
+
+### Optimizations
+
+With `-O1`, a TACKY-level optimization pipeline runs to a fixed point:
+
+- Constant folding (32-bit semantics) and constant-branch simplification
+- Copy propagation
+- Unreachable code elimination
+- Dead store elimination (backward liveness; stores to static variables are preserved)
+
+### Register allocation
+
+The backend performs graph-coloring register allocation (Briggs-style optimistic
+coloring) over an interference graph built from liveness analysis. Twelve
+registers are allocatable (`eax`, `ecx`, `edx`, `edi`, `esi`, `r8d`, `r9d`,
+`ebx`, `r12d`–`r15d`); `r10d`/`r11d` are reserved as scratch. Callee-saved
+registers are saved/restored in the prologue/epilogue, and the stack frame is
+kept 16-byte aligned. Values that cannot be colored are spilled to the stack.
+Use `--no-regalloc` to keep every value on the stack (useful for debugging).
+
+### Diagnostics
+
+Lexing and parsing errors report `file:line:column` against the original source
+(gcc `-E` line markers are tracked). Semantic errors name the offending
+identifier/label.
 
 
 ### Example source 
@@ -146,16 +177,27 @@ SYNOPSIS
        occc [OPTION]… files
 
 OPTIONS
+       Multiple input files are compiled separately and linked together.
+
        -c  Stop before invoking linker (keep .o file)
 
        --codegen
            Run through code generation but stop before emitting assembly
 
-       -d  Write out pre- and post-register-allocation assembly and DOT files
-           of interference graphs. For developer only.
+       -d  Write debug dumps: AST, TACKY, pre/post-register-allocation
+           assembly and DOT files of interference graphs.
 
        --lex
-           Run the lexer
+           Run the lexer (print located tokens)
+
+       --no-regalloc
+           Disable register allocation (keep every value on the stack)
+
+       -O LEVEL
+           Optimization level: 0 (none, default) or 1 (TACKY optimizations)
+
+       -o FILE
+           Place the output into FILE
 
        --parse
            Run the lexer and parser
@@ -170,7 +212,7 @@ OPTIONS
            Run the lexer, parser, and tacky generator
 
        --validate
-           Run the lexer, parser, and semantic analysis 
+           Run the lexer, parser, and semantic analysis
 
 COMMON OPTIONS
        --help[=FMT] (default=auto)
@@ -195,3 +237,24 @@ occc -S foo.c
 ```bash
 occc -c foo.c
 ```
+
+4. optimize:
+```bash
+occc -O1 foo.c -o foo
+```
+
+5. compile and link multiple files:
+```bash
+occc a.c b.c -o program
+```
+
+## Testing
+
+```bash
+dune runtest
+```
+
+The suite compiles a corpus of C programs with `occc` in four modes
+(`-O0`/`-O1` x register allocation / stack) and with `gcc -O0`, then compares
+program output and exit status, plus unit tests for the lexer, constant
+evaluator, optimizer, and semantic diagnostics.

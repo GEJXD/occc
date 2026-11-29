@@ -7,14 +7,19 @@ exception ParserError of string
 module Private = struct
   type expected = Tok of T.t | Name of string
 
+  let pp_pos fmt pos =
+    if pos <> Lexing.dummy_pos then
+      Format.fprintf fmt "%s:%d:%d: " pos.Lexing.pos_fname pos.Lexing.pos_lnum
+        (pos.Lexing.pos_cnum - pos.Lexing.pos_bol + 1)
+
   let pp_expected fmt = function
     | Tok token -> T.pp fmt token
     | Name s -> Format.pp_print_string fmt s
 
-  let raise_error ~expected ~actual =
+  let raise_error ~pos ~expected ~actual =
     let msg =
-      Format.asprintf "Expected %a but found %a" pp_expected expected T.pp
-        actual
+      Format.asprintf "%aExpected %a but found %a" pp_pos pos pp_expected
+        expected T.pp actual
     in
     raise (ParserError msg)
 
@@ -22,14 +27,18 @@ module Private = struct
      error *)
   let expect expected tokens =
     let actual = Tok_stream.take_token tokens in
-    if actual <> expected then raise_error ~expected:(Tok expected) ~actual
+    if actual <> expected then
+      raise_error ~pos:(Tok_stream.position tokens) ~expected:(Tok expected)
+        ~actual
     else ()
 
   (* <identifier> ::= ? An identifier token ? *)
   let parse_id tokens =
     match Tok_stream.take_token tokens with
     | T.Identifier x -> x
-    | other -> raise_error ~expected:(Name "an identifier") ~actual:other
+    | other ->
+        raise_error ~pos:(Tok_stream.position tokens)
+          ~expected:(Name "an identifier") ~actual:other
 
   (* check whether a token is a specifier *)
   let is_specifier = function
@@ -41,8 +50,8 @@ module Private = struct
     let spec = Tok_stream.take_token tokens in
     if is_specifier spec then spec
     else
-      raise_error ~expected:(Name "a type or storage-class specifier")
-        ~actual:spec
+      raise_error ~pos:(Tok_stream.position tokens)
+        ~expected:(Name "a type or storage-class specifier") ~actual:spec
 
   let rec parse_specifier_list tokens =
     let spec = parse_specifier tokens in
@@ -54,9 +63,10 @@ module Private = struct
     | T.KWExtern -> Ast.Extern
     | T.KWStatic -> Ast.Static
     | other ->
-        raise_error ~expected:(Name "a storage class specifier") ~actual:other
+        raise_error ~pos:Lexing.dummy_pos
+          ~expected:(Name "a storage class specifier") ~actual:other
 
-  let parse_type_and_sotrage_class specifier_list =
+  let parse_type_and_storage_class specifier_list =
     let types, storage_classes =
       List.partition (fun tok -> tok = T.KWInt) specifier_list
     in
@@ -91,7 +101,9 @@ module Private = struct
   let parse_int tokens =
     match Tok_stream.take_token tokens with
     | T.Constant c -> Ast.Constant c
-    | other -> raise_error ~expected:(Name "a constant") ~actual:other
+    | other ->
+        raise_error ~pos:(Tok_stream.position tokens)
+          ~expected:(Name "a constant") ~actual:other
 
   (* <unop> ::= "-" | "~" | "!" *)
   let parse_unop tokens =
@@ -99,7 +111,9 @@ module Private = struct
     | T.Tilde -> Ast.Complement
     | T.Hyphen -> Ast.Negate
     | T.Bang -> Ast.Not
-    | other -> raise_error ~expected:(Name "a unary operator") ~actual:other
+    | other ->
+        raise_error ~pos:(Tok_stream.position tokens)
+          ~expected:(Name "a unary operator") ~actual:other
 
   (* <binop> ::= "-" | "+" | "*" | "/" | "%" | "&&" | "||" | "==" | "!=" | "<" |
      "<=" | ">" | ">=" | "=" *)
@@ -123,7 +137,9 @@ module Private = struct
     | T.LessOrEqual -> Ast.LessOrEqual
     | T.GreaterThan -> Ast.GreaterThan
     | T.GreaterOrEqual -> Ast.GreaterOrEqual
-    | other -> raise_error ~expected:(Name "a binary operator") ~actual:other
+    | other ->
+        raise_error ~pos:(Tok_stream.position tokens)
+          ~expected:(Name "a binary operator") ~actual:other
 
   (* <comop> ::= "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" |
      ">>=" *)
@@ -139,7 +155,9 @@ module Private = struct
     | T.CaretEqual -> Ast.BitXorAssign
     | T.LeftShiftEqual -> Ast.ShiftLeftAssign
     | T.RightShiftEqual -> Ast.ShiftRightAssign
-    | other -> raise_error ~expected:(Name "a compound operator") ~actual:other
+    | other ->
+        raise_error ~pos:(Tok_stream.position tokens)
+          ~expected:(Name "a compound operator") ~actual:other
 
   let is_compound_assignment = function
     | T.PlusEqual | T.HyphenEqual | T.StarEqual | T.SlashEqual | T.PercentEqual
@@ -168,7 +186,9 @@ module Private = struct
         let expr = parse_exp 0 tokens in
         expect T.CloseParen tokens;
         expr
-    | other -> raise_error ~expected:(Name "a primary expression") ~actual:other
+    | other ->
+        raise_error ~pos:(Tok_stream.next_position tokens)
+          ~expected:(Name "a primary expression") ~actual:other
 
   (* <postfix> ::= <primary> { "++" | "--" } *)
   and parse_postfix tokens =
@@ -278,7 +298,7 @@ module Private = struct
       as a single function  *)
   let rec parse_declaration tokens =
     let specifiers = parse_specifier_list tokens in
-    let _type, storage_class = parse_type_and_sotrage_class specifiers in
+    let _type, storage_class = parse_type_and_storage_class specifiers in
     let name = parse_id tokens in
     match Tok_stream.peek tokens with
     (* a function declaration *)
@@ -326,6 +346,11 @@ module Private = struct
    *               | "while" "(" <exp> ")" <statement>
    *               | "do" <statement> "while" "(" <exp> ")" ";"
    *               | "for" "(" <for-init> [ <exp> ] ";" [ <exp> ] ")" <statement>
+   *               | "goto" <identifier> ";"
+   *               | <identifier> ":" <statement>
+   *               | "switch" "(" <exp> ")" <statement>
+   *               | "case" <exp> ":" <statement>
+   *               | "default" ":" <statement>
    *               | <exp> ";"
    *               | ";"
    *)
@@ -394,11 +419,43 @@ module Private = struct
         let post = parse_optional_exp T.CloseParen tokens in
         let body = parse_statement tokens in
         Ast.For { init; condition; post; body; id = "" }
-    (* <exp> ";" *)
-    | _ ->
-        let exp = parse_exp 0 tokens in
+    (* "goto" <identifier> ";" *)
+    | T.KWGoto ->
+        let _ = Tok_stream.take_token tokens in
+        let target = parse_id tokens in
         let _ = expect T.Semicolon tokens in
-        Ast.Expression exp
+        Ast.Goto target
+    (* "switch" "(" <exp> ")" <statement> *)
+    | T.KWSwitch ->
+        let _ = Tok_stream.take_token tokens in
+        let _ = expect T.OpenParen tokens in
+        let condition = parse_exp 0 tokens in
+        let _ = expect T.CloseParen tokens in
+        let body = parse_statement tokens in
+        Ast.Switch { condition; body; id = ""; cases = []; default = None }
+    (* "case" <exp> ":" <statement> *)
+    | T.KWCase ->
+        let _ = Tok_stream.take_token tokens in
+        let value = parse_exp 0 tokens in
+        let _ = expect T.Colon tokens in
+        let body = parse_statement tokens in
+        Ast.Case (value, body)
+    (* "default" ":" <statement> *)
+    | T.KWDefault ->
+        let _ = Tok_stream.take_token tokens in
+        let _ = expect T.Colon tokens in
+        Ast.Default (parse_statement tokens)
+    (* <identifier> ":" <statement> | <exp> ";" *)
+    | _ -> (
+        match Tok_stream.npeek 2 tokens with
+        | [ T.Identifier name; T.Colon ] ->
+            let _ = Tok_stream.take_token tokens in
+            let _ = Tok_stream.take_token tokens in
+            Ast.Label (name, parse_statement tokens)
+        | _ ->
+            let exp = parse_exp 0 tokens in
+            let _ = expect T.Semicolon tokens in
+            Ast.Expression exp)
 
   and parse_block_item tokens =
     if is_specifier (Tok_stream.peek tokens) then
@@ -431,8 +488,10 @@ module Private = struct
 end
 
 let parser tokens =
-  try
-    let token_stream = Tok_stream.of_list tokens in
-    Private.parse_program token_stream
+  let token_stream = Tok_stream.of_list tokens in
+  try Private.parse_program token_stream
   with Tok_stream.End_of_stream ->
-    raise (ParserError "Unexpected end of file")
+    let pos = Tok_stream.next_position token_stream in
+    raise
+      (ParserError
+         (Format.asprintf "%aUnexpected end of file" Private.pp_pos pos))

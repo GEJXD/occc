@@ -13,7 +13,3 @@ module ListUtil = struct
         (h :: take, remain)
     | lst -> ([], lst)
 end
-
-module StringUtil = struct
-  let drop n s = String.sub s n (String.length s - n)
-end

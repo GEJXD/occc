@@ -213,6 +213,12 @@ let rec emit_tacky_for_statement = function
       emit_tacky_for_while_loop condition body id
   | Ast.For { init; condition; post; body; id } ->
       emit_tacky_for_for_loop init condition post body id
+  | Ast.Label (name, s) -> T.Label name :: emit_tacky_for_statement s
+  | Ast.Goto name -> [ T.Jump name ]
+  | Ast.Switch { condition; body; id; cases; default } ->
+      emit_tacky_for_switch condition body id cases default
+  | Ast.Case _ | Ast.Default _ ->
+      failwith "Internal error: case/default not lowered to labels"
   | Ast.Null -> []
 
 and emit_tacky_for_block_item = function
@@ -297,6 +303,28 @@ and emit_tacky_for_for_loop init condition post body id =
   @ emit_tacky_for_statement body
   @ (T.Label cont_label :: post_instructions)
   @ [ T.Jump start_label; T.Label br_label ]
+
+and emit_tacky_for_switch condition body id cases default =
+  let eval_cond, c = emit_tacky_for_exp condition in
+  let end_label = break_label id in
+  (* linear dispatch: compare the condition against each case value *)
+  let dispatch =
+    List.concat_map
+      (fun (value, label) ->
+        let tmp = T.Var (Unique_ids.make_temporary ()) in
+        [
+          T.Binary
+            { op = T.Equal; src1 = c; src2 = T.Constant value; dst = tmp };
+          T.JumpIfNotZero (tmp, label);
+        ])
+      cases
+  in
+  let fallthrough =
+    [ T.Jump (match default with Some l -> l | None -> end_label) ]
+  in
+  eval_cond @ dispatch @ fallthrough
+  @ emit_tacky_for_statement body
+  @ [ T.Label end_label ]
 
 let emit_fun_declaration = function
   | Ast.FunDecl { name; params; body = Some (Block block_items); _ } ->

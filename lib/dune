@@ -16,15 +16,18 @@
   lexer
   settings
   compile
+  const_eval
   ast
   ast_print
   parser
   tok_stream
   assembly
   codegen
+  regalloc
   emit
   tacky
   tacky_gen
+  tacky_opt
   tacky_print
   unique_ids
   replace_pseudos
@@ -35,8 +38,6 @@
   types
   symbols
   rounding)
- (libraries re camlp-streams)
  (preprocess
   (pps ppx_deriving.show))
- (instrumentation
-  (backend bisect_ppx)))
+)

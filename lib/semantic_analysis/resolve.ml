@@ -1,5 +1,6 @@
 open Ast
 module StringMap = Map.Make (String)
+module StringSet = Set.Make (String)
 
 type var_entry = {
   unique_name : string;
@@ -125,27 +126,61 @@ let resolve_for_init id_map = function
       let new_map, resolved_decl = resolve_local_var_declaration id_map d in
       (new_map, InitDecl resolved_decl)
 
-let rec resolve_statement id_map = function
+(* Labels have function scope: collect every label in a function body,
+   reject duplicates, and assign each a unique name so labels from different
+   functions cannot collide in the generated assembly. *)
+let rec collect_labels acc = function
+  | Label (name, s) -> collect_labels (name :: acc) s
+  | Compound (Block items) ->
+      List.fold_left
+        (fun acc item ->
+          match item with S s -> collect_labels acc s | D _ -> acc)
+        acc items
+  | If { then_clause; else_clause; _ } ->
+      let acc = collect_labels acc then_clause in
+      Option.fold ~none:acc ~some:(collect_labels acc) else_clause
+  | While { body; _ } | DoWhile { body; _ } -> collect_labels acc body
+  | For { body; _ } -> collect_labels acc body
+  | Switch { body; _ } -> collect_labels acc body
+  | Case (_, s) | Default s -> collect_labels acc s
+  | _ -> acc
+
+let make_label_map body =
+  let names = collect_labels [] body in
+  let _, map =
+    List.fold_left
+      (fun (seen, map) name ->
+        if StringSet.mem name seen then
+          failwith ("Duplicate label " ^ name);
+        ( StringSet.add name seen,
+          StringMap.add name (Unique_ids.make_named_temporary name) map ))
+      (StringSet.empty, StringMap.empty)
+      names
+  in
+  map
+
+let rec resolve_statement ~label_map id_map = function
   | Return exp -> Return (resolve_exp id_map exp)
   | Expression exp -> Expression (resolve_exp id_map exp)
   | If { condition; then_clause; else_clause } ->
       If
         {
           condition = resolve_exp id_map condition;
-          then_clause = resolve_statement id_map then_clause;
-          else_clause = Option.map (resolve_statement id_map) else_clause;
+          then_clause = resolve_statement ~label_map id_map then_clause;
+          else_clause =
+            Option.map (resolve_statement ~label_map id_map) else_clause;
         }
   | While { condition; body; id } ->
       While
         {
           condition = resolve_exp id_map condition;
-          body = resolve_statement id_map body;
+          body = resolve_statement ~label_map id_map body;
           id;
         }
   | DoWhile { body; condition; id } ->
       DoWhile
         {
-          body = resolve_statement id_map body;
+          body = resolve_statement ~label_map id_map body;
           condition = resolve_exp id_map condition;
           id;
         }
@@ -157,24 +192,44 @@ let rec resolve_statement id_map = function
           init = resolved_init;
           condition = resolve_optional_exp id_map2 condition;
           post = resolve_optional_exp id_map2 post;
-          body = resolve_statement id_map2 body;
+          body = resolve_statement ~label_map id_map2 body;
           id;
         }
   | Compound block ->
       let new_variable_map = copy_identifier_map id_map in
-      Compound (resolve_block new_variable_map block)
+      Compound (resolve_block ~label_map new_variable_map block)
+  | Label (name, s) ->
+      Label
+        ( StringMap.find name label_map,
+          resolve_statement ~label_map id_map s )
+  | Goto name -> (
+      match StringMap.find_opt name label_map with
+      | Some unique -> Goto unique
+      | None -> failwith ("Use of undeclared label " ^ name))
+  | Switch sw ->
+      Switch
+        {
+          sw with
+          condition = resolve_exp id_map sw.condition;
+          body = resolve_statement ~label_map id_map sw.body;
+        }
+  | Case (e, s) ->
+      Case (resolve_exp id_map e, resolve_statement ~label_map id_map s)
+  | Default s -> Default (resolve_statement ~label_map id_map s)
   | (Null | Break _ | Continue _) as s -> s
 
-and resolve_block_item id_map = function
+and resolve_block_item ~label_map id_map = function
   | S s ->
-      let resolved_s = resolve_statement id_map s in
+      let resolved_s = resolve_statement ~label_map id_map s in
       (id_map, S resolved_s)
   | D d ->
       let new_map, resolved_d = resolve_local_declaration id_map d in
       (new_map, D resolved_d)
 
-and resolve_block id_map (Block items) =
-  let _, resolved_items = List.fold_left_map resolve_block_item id_map items in
+and resolve_block ~label_map id_map (Block items) =
+  let _, resolved_items =
+    List.fold_left_map (resolve_block_item ~label_map) id_map items
+  in
   Block resolved_items
 
 and resolve_local_declaration id_map = function
@@ -209,7 +264,14 @@ and resolve_function_declaration id_map fn =
       let new_map = StringMap.add fn.name new_entry id_map in
       let inner_map = copy_identifier_map new_map in
       let inner_map1, resolved_params = resolve_params inner_map fn.params in
-      let resolved_body = Option.map (resolve_block inner_map1) fn.body in
+      let label_map =
+        match fn.body with
+        | Some block -> make_label_map (Compound block)
+        | None -> StringMap.empty
+      in
+      let resolved_body =
+        Option.map (resolve_block ~label_map inner_map1) fn.body
+      in
       (new_map, { fn with params = resolved_params; body = resolved_body })
 
 let resolve_file_scope_variable_declaration id_map

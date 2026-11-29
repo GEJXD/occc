@@ -11,13 +11,9 @@ bug-reports: "https://github.com/GEJXD/occc/issues"
 depends: [
   "ocaml" {>= "4.14.0"}
   "dune" {>= "3.7"}
-  "bisect_ppx"
   "ppx_deriving"
-  "ppx_expect"
-  "ppx_inline_test"
   "cmdliner"
-  "camlp-streams"
-  "re"
+  "ounit2" {with-test}
   "odoc" {with-doc}
 ]
 build: [

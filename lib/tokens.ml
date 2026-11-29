@@ -34,7 +34,7 @@ type t =
   (* logical operator *)
   | Bang (* ! *)
   | LogicalAnd (* && *)
-  | LogicalOr (* !! *)
+  | LogicalOr (* || *)
   | DoubleEqual (* == *)
   | NotEqual (* != *)
   | LessThan (* < *)
@@ -70,5 +70,13 @@ type t =
   (* file scope *)
   | KWStatic
   | KWExtern
+  (* goto and switch *)
+  | KWGoto
+  | KWSwitch
+  | KWCase
+  | KWDefault
 [@@deriving show]
 (* ppx extension, construct a t.pp *)
+
+(* A token together with its source location. *)
+type located = { token : t; pos : Lexing.position }

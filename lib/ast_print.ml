@@ -232,6 +232,42 @@ and print_statement ?(indent = 0) stmt =
       print_statement ~indent:(indent + 2) body;
       print_indent indent;
       printf "}\n"
+  | Label (name, s) ->
+      printf "Label(\"%s\",\n" name;
+      print_statement ~indent:(indent + 1) s;
+      print_indent indent;
+      printf ")\n"
+  | Goto name -> printf "Goto(\"%s\")\n" name
+  | Case (e, s) ->
+      printf "Case(\n";
+      print_exp ~indent:(indent + 1) e;
+      print_statement ~indent:(indent + 1) s;
+      print_indent indent;
+      printf ")\n"
+  | Default s ->
+      printf "Default(\n";
+      print_statement ~indent:(indent + 1) s;
+      print_indent indent;
+      printf ")\n"
+  | Switch { condition; body; id; cases; default } ->
+      printf "Switch {\n";
+      print_indent (indent + 1);
+      printf "id = \"%s\";\n" id;
+      print_indent (indent + 1);
+      printf "cases = [%s];\n"
+        (String.concat "; "
+           (List.map (fun (v, l) -> sprintf "(%d, \"%s\")" v l) cases));
+      print_indent (indent + 1);
+      printf "default = %s;\n"
+        (match default with Some l -> sprintf "\"%s\"" l | None -> "None");
+      print_indent (indent + 1);
+      printf "condition = \n";
+      print_exp ~indent:(indent + 2) condition;
+      print_indent (indent + 1);
+      printf "body = \n";
+      print_statement ~indent:(indent + 2) body;
+      print_indent indent;
+      printf "}\n"
   | Null -> printf "Null\n"
 
 (* ========== Declaration & Block Printing ========== *)
@@ -396,4 +432,12 @@ let rec print_statement_inline stmt =
       sprintf "for (%s; %s; %s) %s /* id=%s */" init_str cond_str post_str
         (print_statement_inline body)
         id
+  | Label (name, s) -> sprintf "%s: %s" name (print_statement_inline s)
+  | Goto name -> sprintf "goto %s;" name
+  | Case (e, s) ->
+      sprintf "case %s: %s" (print_exp_inline e) (print_statement_inline s)
+  | Default s -> sprintf "default: %s" (print_statement_inline s)
+  | Switch { condition; body; _ } ->
+      sprintf "switch (%s) %s" (print_exp_inline condition)
+        (print_statement_inline body)
   | Null -> ";"

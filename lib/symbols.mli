@@ -7,6 +7,8 @@ type identifier_attrs =
 
 type entry = { t : Types.t; attrs : identifier_attrs }
 
+val reset : unit -> unit
+
 val add_automatic_var : string -> t:Types.t -> unit
 
 val add_static_var :
