@@ -83,11 +83,11 @@ and collect_cases body =
     | Case (e, s) ->
         let v =
           match Const_eval.eval e with
-          | Some v -> v
+          | Some (v, _) -> v
           | None -> failwith "Case label does not reduce to an integer constant"
         in
         if Hashtbl.mem seen_values v then
-          failwith (Printf.sprintf "Duplicate case value %d" v);
+          failwith (Printf.sprintf "Duplicate case value %Ld" v);
         Hashtbl.replace seen_values v ();
         let label = Unique_ids.make_label "case" in
         cases := (v, label) :: !cases;

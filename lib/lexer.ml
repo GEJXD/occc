@@ -7,6 +7,19 @@ exception LexError of string
 
 let keyword_of_string = function
   | "int" -> Some Tokens.KWInt
+  | "long" -> Some Tokens.KWLong
+  | "unsigned" -> Some Tokens.KWUnsigned
+  | "signed" -> Some Tokens.KWSigned
+  | "char" -> Some Tokens.KWChar
+  | "short" -> Some Tokens.KWShort
+  | "int8_t" -> Some (Tokens.FixedWidthType ("int8_t", Types.SChar))
+  | "uint8_t" -> Some (Tokens.FixedWidthType ("uint8_t", Types.UChar))
+  | "int16_t" -> Some (Tokens.FixedWidthType ("int16_t", Types.Short))
+  | "uint16_t" -> Some (Tokens.FixedWidthType ("uint16_t", Types.UShort))
+  | "int32_t" -> Some (Tokens.FixedWidthType ("int32_t", Types.Int))
+  | "uint32_t" -> Some (Tokens.FixedWidthType ("uint32_t", Types.UInt))
+  | "int64_t" -> Some (Tokens.FixedWidthType ("int64_t", Types.Long))
+  | "uint64_t" -> Some (Tokens.FixedWidthType ("uint64_t", Types.ULong))
   | "return" -> Some Tokens.KWReturn
   | "void" -> Some Tokens.KWVoid
   | "if" -> Some Tokens.KWIf
@@ -22,6 +35,10 @@ let keyword_of_string = function
   | "switch" -> Some Tokens.KWSwitch
   | "case" -> Some Tokens.KWCase
   | "default" -> Some Tokens.KWDefault
+  | "sizeof" -> Some Tokens.KWSizeof
+  | "struct" -> Some Tokens.KWStruct
+  | "enum" -> Some Tokens.KWEnum
+  | "typedef" -> Some Tokens.KWTypedef
   | _ -> None
 
 let is_ident_start c =
@@ -34,11 +51,34 @@ let is_octal c = c >= '0' && c <= '7'
 let is_hex c =
   is_digit c || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 
-(* Wrap an arbitrary-precision-enough OCaml int to signed 32-bit, matching
-   the width of the C int we support. *)
-let wrap32 n =
-  let n = n land 0xFFFFFFFF in
-  if n >= 0x80000000 then n - 0x100000000 else n
+let digit_value c =
+  if is_digit c then Char.code c - Char.code '0'
+  else Char.code (Char.lowercase_ascii c) - Char.code 'a' + 10
+
+(* C17 integer constant typing: pick the first candidate type whose range
+   holds the value. [v] is the 64-bit bit pattern of the magnitude; a
+   magnitude above 2^63-1 appears negative. Decimal literals never consider
+   unsigned types unless a u suffix is present. *)
+let fits_type t v =
+  let open Int64 in
+  match t with
+  | Types.Int -> compare v (of_int32 Int32.min_int) >= 0 && compare v (of_int32 Int32.max_int) <= 0
+  | Types.UInt -> compare v 0L >= 0 && compare v 0xFFFFFFFFL <= 0
+  | Types.Long -> compare v 0L >= 0
+  | Types.ULong -> true
+  | _ -> failwith "Internal error: not an integer constant type"
+
+let constant_type ~base ~has_u ~has_l v =
+  let candidates =
+    match (has_u, has_l, base) with
+    | false, false, 10 -> Types.[ Int; Long ]
+    | false, false, _ -> Types.[ Int; UInt; Long; ULong ]
+    | true, false, _ -> Types.[ UInt; ULong ]
+    | false, true, 10 -> Types.[ Long ]
+    | false, true, _ -> Types.[ Long; ULong ]
+    | true, true, _ -> Types.[ ULong ]
+  in
+  List.find_opt (fun t -> fits_type t v) candidates
 
 let lexer ?(file = "<input>") (input : string) : Tokens.located list =
   let len = String.length input in
@@ -160,29 +200,116 @@ let lexer ?(file = "<input>") (input : string) : Tokens.located list =
       | 8 -> is_octal (cur ())
       | _ -> is_digit (cur ())
     in
+    let acc = ref 0L in
     let dstart = !i in
     while digit_ok () do
+      let d = Int64.of_int (digit_value (cur ())) in
+      let b = Int64.of_int !base in
+      (* reject magnitudes above 2^64-1 before they wrap *)
+      if
+        Int64.unsigned_compare !acc
+          (Int64.unsigned_div (Int64.sub 0xFFFFFFFFFFFFFFFFL d) b)
+        > 0
+      then error "integer constant too large";
+      acc := Int64.add (Int64.mul !acc b) d;
       advance ()
     done;
     if !i = dstart then error "invalid integer constant";
     if !base = 8 && (cur () = '8' || cur () = '9') then
       error "invalid octal digit in integer constant";
+    let has_u = ref false and has_l = ref false in
+    let suffix_done = ref false in
+    while not !suffix_done do
+      match cur () with
+      | ('u' | 'U') when not !has_u ->
+          has_u := true;
+          advance ()
+      | ('l' | 'L') when not !has_l ->
+          has_l := true;
+          advance ()
+      | 'l' | 'L' -> error "long long constants are not supported"
+      | _ -> suffix_done := true
+    done;
     if is_ident_char (cur ()) then
-      error "invalid suffix on integer constant (only plain int is supported)";
-    let digits = String.sub input dstart (!i - dstart) in
-    let normalized =
-      match !base with
-      | 16 -> "0x" ^ digits
-      | 8 -> "0o" ^ digits
-      | _ -> digits
+      error "invalid suffix on integer constant";
+    match constant_type ~base:!base ~has_u:!has_u ~has_l:!has_l !acc with
+    | Some t -> Tokens.Constant (Types.normalize t !acc, t)
+    | None -> error "integer constant too large for its type"
+  in
+  let scan_escape () =
+    advance (); (* backslash *)
+    match cur () with
+    | 'a' -> advance (); 7
+    | 'b' -> advance (); 8
+    | 'f' -> advance (); 12
+    | 'n' -> advance (); 10
+    | 'r' -> advance (); 13
+    | 't' -> advance (); 9
+    | 'v' -> advance (); 11
+    | '\\' -> advance (); 92
+    | '\'' -> advance (); 39
+    | '"' -> advance (); 34
+    | '?' -> advance (); 63
+    | c when is_octal c ->
+        let v = ref 0 in
+        for _ = 1 to 3 do
+          if is_octal (cur ()) then begin
+            v := (!v * 8) + (Char.code (cur ()) - Char.code '0');
+            advance ()
+          end
+        done;
+        if !v > 255 then error "octal escape sequence out of range";
+        !v
+    | 'x' ->
+        advance ();
+        let hstart = !i in
+        let v = ref 0 in
+        while is_hex (cur ()) do
+          v := (!v * 16) + digit_value (cur ());
+          if !v > 0x7FFFFFFF then
+            error "hex escape sequence out of range";
+          advance ()
+        done;
+        if !i = hstart then error "expected hex digit in escape sequence";
+        !v
+    | _ -> error "unknown escape sequence"
+  in
+  let scan_char () =
+    advance (); (* opening quote *)
+    let value =
+      if cur () = '\\' then scan_escape ()
+      else if cur () = '\000' || cur () = '\n' then
+        error "unterminated character constant"
+      else if cur () = '\'' then error "empty character constant"
+      else begin
+        let c = Char.code (cur ()) in
+        advance ();
+        c
+      end
     in
-    let v =
-      try Int64.of_string normalized
-      with Failure _ -> error "integer constant too large"
-    in
-    if v > 0xFFFFFFFFL then
-      error "integer constant too large for 32-bit int";
-    Tokens.Constant (wrap32 (Int64.to_int v))
+    if cur () <> '\'' then error "multi-character character constant";
+    advance ();
+    (* character constants have type int in C *)
+    Tokens.Constant (Int64.of_int value, Types.Int)
+  in
+  let scan_string () =
+    advance (); (* opening quote *)
+    let buf = Buffer.create 16 in
+    while cur () <> '"' do
+      if cur () = '\000' || cur () = '\n' then
+        error "unterminated string literal";
+      let c =
+        if cur () = '\\' then scan_escape ()
+        else begin
+          let c = Char.code (cur ()) in
+          advance ();
+          c
+        end
+      in
+      Buffer.add_char buf (Char.chr (c land 0xFF))
+    done;
+    advance (); (* closing quote *)
+    Tokens.StringLiteral (Buffer.contents buf)
   in
   let scan_punct () =
     let c = cur () in
@@ -234,6 +361,7 @@ let lexer ?(file = "<input>") (input : string) : Tokens.located list =
         match at 1 with
         | '-' -> advance_n 2; Tokens.DoubleHyphen
         | '=' -> advance_n 2; Tokens.HyphenEqual
+        | '>' -> advance_n 2; Tokens.Arrow
         | _ -> advance (); Tokens.Hyphen)
     | '&' -> (
         match at 1 with
@@ -280,6 +408,9 @@ let lexer ?(file = "<input>") (input : string) : Tokens.located list =
         else begin
           advance (); Tokens.Percent
         end
+    | '[' -> advance (); Tokens.OpenBracket
+    | ']' -> advance (); Tokens.CloseBracket
+    | '.' -> advance (); Tokens.Dot
     | _ -> error (Printf.sprintf "unexpected character %s" (Char.escaped c))
   in
   let rec loop acc =
@@ -290,6 +421,8 @@ let lexer ?(file = "<input>") (input : string) : Tokens.located list =
       let token =
         if is_ident_start (cur ()) then scan_ident ()
         else if is_digit (cur ()) then scan_number ()
+        else if cur () = '\'' then scan_char ()
+        else if cur () = '"' then scan_string ()
         else scan_punct ()
       in
       loop ({ Tokens.token; pos } :: acc)
@@ -298,10 +431,21 @@ let lexer ?(file = "<input>") (input : string) : Tokens.located list =
 
 let token_to_string = function
   | Tokens.Identifier s -> Printf.sprintf "identifier(%s)" s
-  | Tokens.Constant n -> Printf.sprintf "constant(%d)" n
+  | Tokens.Constant (v, t) ->
+      Printf.sprintf "constant(%Ld:%s)" v (Types.to_string t)
+  | Tokens.StringLiteral s -> Printf.sprintf "string(%S)" s
   | Tokens.KWInt -> "int"
+  | Tokens.KWLong -> "long"
+  | Tokens.KWUnsigned -> "unsigned"
+  | Tokens.KWSigned -> "signed"
+  | Tokens.KWChar -> "char"
+  | Tokens.KWShort -> "short"
+  | Tokens.FixedWidthType (name, _) -> name
   | Tokens.KWReturn -> "return"
   | Tokens.KWVoid -> "void"
+  | Tokens.KWStruct -> "struct"
+  | Tokens.KWEnum -> "enum"
+  | Tokens.KWTypedef -> "typedef"
   | Tokens.KWIf -> "if"
   | Tokens.KWElse -> "else"
   | Tokens.KWDo -> "do"
@@ -315,6 +459,7 @@ let token_to_string = function
   | Tokens.KWSwitch -> "switch"
   | Tokens.KWCase -> "case"
   | Tokens.KWDefault -> "default"
+  | Tokens.KWSizeof -> "sizeof"
   | Tokens.Semicolon -> ";"
   | Tokens.OpenBrace -> "{"
   | Tokens.CloseBrace -> "}"
@@ -356,3 +501,7 @@ let token_to_string = function
   | Tokens.QuestionMark -> "?"
   | Tokens.Colon -> ":"
   | Tokens.Comma -> ","
+  | Tokens.OpenBracket -> "["
+  | Tokens.CloseBracket -> "]"
+  | Tokens.Dot -> "."
+  | Tokens.Arrow -> "->"

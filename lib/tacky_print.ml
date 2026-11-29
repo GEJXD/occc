@@ -26,11 +26,14 @@ let pp_binary_operator out = function
   | GreaterOrEqual -> Format.pp_print_string out ">="
 
 let pp_tacky_val out = function
-  | Constant i -> Format.pp_print_int out i
+  | Constant (i, _) -> Format.fprintf out "%Ld" i
   | Var s -> Format.pp_print_string out s
 
 let pp_instruction out = function
-  | Return v -> Format.fprintf out "Return(%a)" pp_tacky_val v
+  | Return v -> (
+      match v with
+      | Some v -> Format.fprintf out "Return(%a)" pp_tacky_val v
+      | None -> Format.pp_print_string out "Return")
   | Unary { op; src; dst } ->
       Format.fprintf out "%a = %a%a" pp_tacky_val dst pp_unary_operator op
         pp_tacky_val src
@@ -39,6 +42,21 @@ let pp_instruction out = function
         pp_binary_operator op pp_tacky_val src2
   | Copy { src; dst } ->
       Format.fprintf out "%a = %a" pp_tacky_val dst pp_tacky_val src
+  | SignExtend { src; dst } ->
+      Format.fprintf out "%a = SignExtend(%a)" pp_tacky_val dst pp_tacky_val src
+  | ZeroExtend { src; dst } ->
+      Format.fprintf out "%a = ZeroExtend(%a)" pp_tacky_val dst pp_tacky_val src
+  | Truncate { src; dst } ->
+      Format.fprintf out "%a = Truncate(%a)" pp_tacky_val dst pp_tacky_val src
+  | AddrOf { src; dst } ->
+      Format.fprintf out "%a = AddrOf(%s)" pp_tacky_val dst src
+  | Load { src; dst } ->
+      Format.fprintf out "%a = Load(%a)" pp_tacky_val dst pp_tacky_val src
+  | Store { src; dst } ->
+      Format.fprintf out "Store(%a, %a)" pp_tacky_val src pp_tacky_val dst
+  | AddPtr { ptr; index; scale; dst } ->
+      Format.fprintf out "%a = AddPtr(%a, %a, %d)" pp_tacky_val dst
+        pp_tacky_val ptr pp_tacky_val index scale
   | Jump s -> Format.fprintf out "Jump(%s)" s
   | JumpIfZero (cond, target) ->
       Format.fprintf out "JumpIfZero(%a, %s)" pp_tacky_val cond target
@@ -48,7 +66,7 @@ let pp_instruction out = function
       Format.pp_print_break out 0 (-2);
       Format.fprintf out "%s:" s
   | FunCall { f; args; dst } ->
-      Format.fprintf out "%a = %s(%a)" pp_tacky_val dst f
+      Format.fprintf out "%a = %a(%a)" pp_tacky_val dst pp_tacky_val f
         Format.(pp_print_list ~pp_sep:comma_sep pp_tacky_val)
         args
 
@@ -67,10 +85,19 @@ let pp_function_definition global name params out body =
 let pp_tl out = function
   | Function { global; name; params; body } ->
       pp_function_definition global name params out body
-  | StaticVariable { global; name; init } ->
+  | StaticVariable { global; name; t; init } ->
       Format.pp_open_vbox out 0;
       if global then Format.pp_print_string out "global ";
-      Format.fprintf out "%s = %d" name init;
+      Format.fprintf out "%s %s = " (Types.to_string t) name;
+      Format.pp_print_list
+        ~pp_sep:(fun out () -> Format.pp_print_string out ", ")
+        (fun out piece ->
+          match piece with
+          | Types.InitValue (v, vt) ->
+              Format.fprintf out "%Ld:%s" v (Types.to_string vt)
+          | Types.InitZero n -> Format.fprintf out "zero(%d)" n
+          | Types.InitAddr s -> Format.fprintf out "&%s" s)
+        out init;
       Format.pp_close_box out ()
 
 let pp_program out (Program tls) =

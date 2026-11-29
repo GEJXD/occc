@@ -8,7 +8,65 @@ This project is for learning compiler, it is not intended for compiling real C p
 
 ### Type system
 
-Currently only valid type are `int`. But function parameters can be `void`.
+The integer family: `char`, `signed char`, `unsigned char`, `short`,
+`unsigned short`, `int`, `unsigned int`, `long`, `unsigned long`, plus the
+`signed`/`unsigned`/`long`/`short` specifier combinations (`signed int`,
+`long int`, `unsigned short int`, ...). Plain `char` is signed on this
+target. Function parameters can also be `void`.
+
+The fixed-width names `int8_t`, `uint8_t`, `int16_t`, `uint16_t`, `int32_t`,
+`uint32_t`, `int64_t`, `uint64_t` are built-in type specifiers (aliases for
+the corresponding types above) and need no `#include`; they must be used on
+their own (`unsigned int32_t` is invalid). Including `<stdint.h>` is not
+supported; the built-in names above replace it.
+
+Integer promotions (`char`- and `short`-sized operands become `int`) and the
+usual arithmetic conversions are applied to operators; assignments, returns,
+arguments and conditional branches convert implicitly, and explicit casts
+`(unsigned long)x` are supported. `long long` is not supported.
+
+Pointers: any object type can be pointed at (`int *`, `char **`, `void *`,
+...), with address-of `&`, dereference `*`, null pointer constant `0`,
+pointer arithmetic (`p + n`, `p - n`, `p - q`, scaled by the pointee size),
+pointer comparisons and casts. `void` is supported as a function return
+type (with `return;`); `void` variables and parameters are rejected.
+
+Arrays: fixed-size (`int a[10]`, `int m[2][3]`) with brace initializers
+(`{1,2,3}`, nested `{{1,2},{3,4}}`, or flat brace elision), size inference
+(`int a[] = {...}`), subscripting `a[i]`, `sizeof`, and array-to-pointer
+decay (passing `a` where `int *` is expected; `a[i]` lowers to `*(a+i)`).
+Array parameters decay to pointers. Pointers to arrays (`int (*p)[3]`) are
+supported. Variable-length arrays are not supported.
+
+Strings: string literals `"hello"` (with escapes and adjacent-literal
+concatenation) are static `char` arrays; they decay to `char *` and can
+initialize a char array (`char s[] = "hi";`).
+
+Structs: `struct S { ... };` definitions with member access `s.x` and
+`p->x`, `sizeof`, assignment (by-value copy), brace initializers, nested
+structs, arrays of structs, and array members. Structs are passed and
+returned by value following the System V AMD64 ABI (registers for <= 16
+bytes, stack / hidden sret pointer otherwise). `union`, flexible array
+members, and anonymous structs are not supported.
+
+Typedefs: `typedef int myint;`, `typedef int (*unary)(int);`, and
+`typedef struct S { ... } S;` create type aliases usable anywhere a type
+specifier is allowed. Typedef names obey block scope and may be shadowed by
+ordinary identifiers in inner scopes; redefining a typedef to the same type in
+the same scope is allowed.
+
+Enums: `enum Color { RED, GREEN = 5, BLUE };` and anonymous `enum { ... };`.
+Enumeration constants are `int` values (auto-incrementing unless given an
+explicit integer constant expression) usable in constant expressions such as
+array sizes and `case` labels. Each enum type is compatible with `int`.
+
+Function pointers: `int (*fp)(int) = &f;` (or `= f;`, since a function
+designator decays to a pointer), indirect calls `fp(x)` and `(*fp)(x)`,
+typedefs of function-pointer type, arrays of function pointers, and function
+pointers as parameters, struct members, and return types. Function pointers
+support assignment, comparison, null-pointer constants, and casts, but not
+arithmetic. Calls through function pointers follow the same System V ABI as
+direct calls (including stack arguments and large-struct sret returns).
 
 ### Storage class
 
@@ -18,12 +76,13 @@ support file scope declarations and multi-file compilation.
 
 ### Expressions
 
-- Unary Operators: `-`, `~`, `!`, `++`, `--`
+- Unary Operators: `-`, `+`, `~`, `!`, `++`, `--`, `&` (address-of), `*` (dereference), `sizeof`
 - Binary Operators: `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, `&&`, `||`, `==`, `!=`, `<`, `<=`, `>`, `>=`
 - Compound Operators: `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`
 - Assignment: `=`
 - Conditional Operator: `cond ? then_exp : else_exp`
-- Function Call.
+- Function Call, including indirect calls through function pointers.
+- Postfix: array subscript `a[i]`, struct member `s.x`, pointer member `p->x`
 
 ### Statements
 
@@ -33,19 +92,30 @@ support file scope declarations and multi-file compilation.
 - Loop Control: `break`, `continue`
 - Jump Statements: `goto label`, labeled statements `label: stmt`
 - Switch Statements: `switch (cond) stmt`, `case <const-exp>: stmt`, `default: stmt` (with fallthrough)
-- Return: `return`
+- Return: `return exp;`, `return;` (in void functions)
 
 ### Declaractions
 - top-level declaractions / definitions: include variables and functions
 - block: { ... }
+- `typedef` type aliases and `enum` definitions (file or block scope)
 
 ### unsupported features
 
-Floating-Points, `struct`, Arrays, Pointers, Characters and Strings, Dynamic Memory Allocation, comma-separated declarators (`int a, b;`), the comma operator, `sizeof`, casts, etc.
+Floating-Points, Dynamic Memory Allocation, comma-separated declarators (`int a, b;`), the comma operator, `long long`, `union`, variable-length arrays, anonymous structs/unions, flexible array members, etc.
 
 ### Literals
 
-Integer literals in decimal (`42`), hexadecimal (`0xFF`), and octal (`010`) form. Values are wrapped to 32-bit `int` width.
+Integer literals in decimal (`42`), hexadecimal (`0xFF`), and octal (`010`)
+form, with optional `u`/`U` and `l`/`L` suffixes in either order (`10UL`,
+`0xFFu`). The type is the first candidate that fits the value, following C17
+rules (decimal literals without a `u` suffix are never unsigned). Values wrap
+to their type's width.
+
+Character constants (`'a'`, `'\n'`, `'\x41'`, `'\101'`) have type `int`.
+
+String literals (`"hello"`, `"a\nb"`, `"ab" "cd"`) support the same escape
+sequences as character constants and adjacent-literal concatenation. Each is
+a static, NUL-terminated `char` array that decays to `char *`.
 
 ### Optimizations
 

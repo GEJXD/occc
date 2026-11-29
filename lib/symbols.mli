@@ -1,4 +1,8 @@
-type initial_value = Tentative | Initial of int | NoInitializer
+type initial_value =
+  | Tentative
+  | Initial of Int64.t
+  | NoInitializer
+  | AggregateInit of Types.static_init list
 
 type identifier_attrs =
   | FunAttr of { defined : bool; global : bool; stack_frame_size : int }
@@ -8,6 +12,8 @@ type identifier_attrs =
 type entry = { t : Types.t; attrs : identifier_attrs }
 
 val reset : unit -> unit
+val mark_address_taken : string -> unit
+val is_address_taken : string -> bool
 
 val add_automatic_var : string -> t:Types.t -> unit
 

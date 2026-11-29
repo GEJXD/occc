@@ -1,28 +1,111 @@
 open Assembly
 
-let fixup_instruction = function
+(* Whether an immediate is encodable for an instruction of this size.
+   Narrow immediates may use the full unsigned range; quadword immediates
+   are sign-extended from 32 bits. *)
+let fits_imm size v =
+  match size with
+  | Byte -> Int64.(compare v (-128L) >= 0 && compare v 255L <= 0)
+  | Word -> Int64.(compare v (-32768L) >= 0 && compare v 65535L <= 0)
+  | Longword ->
+      Int64.(
+        compare v (of_int32 Int32.min_int) >= 0 && compare v 0xFFFFFFFFL <= 0)
+  | Quadword -> fits_signed32 v
+
+let normalize_imm size v =
+  match size with
+  | Byte -> Types.normalize Types.SChar v
+  | Word -> Types.normalize Types.Short v
+  | Longword -> Types.normalize Types.Int v
+  | Quadword -> v
+
+let is_mem = function Stack _ | Data _ -> true | _ -> false
+
+let rec fixup_instruction instr =
+  match instr with
   (* drop redundant register-to-self moves (often produced by allocation) *)
-  | Mov (src, dst) when src = dst -> []
+  | Mov (_, src, dst) when src = dst -> []
+  (* conversions: the extend instructions need a register destination and
+     cannot take immediates; route through scratch as needed *)
+  | SignExtend { src_size; dst_size; src; dst } ->
+      let src_instrs, src' =
+        match src with
+        | Imm _ -> ([ Mov (src_size, src, Reg R10) ], Reg R10)
+        | _ -> ([], src)
+      in
+      if is_mem dst then
+        src_instrs
+        @ [
+            Movsx (src_size, dst_size, src', Reg R10);
+            Mov (dst_size, Reg R10, dst);
+          ]
+      else src_instrs @ [ Movsx (src_size, dst_size, src', dst) ]
+  | ZeroExtend { src_size; dst_size; src; dst } ->
+      if src_size = Longword && dst_size = Quadword then
+        (* a longword move into a register zero-extends to 64 bits; a memory
+           destination needs the full quadword written *)
+        if is_mem dst then
+          [ Mov (Longword, src, Reg R10); Mov (Quadword, Reg R10, dst) ]
+        else [ Mov (Longword, src, dst) ]
+      else
+        let src_instrs, src' =
+          match src with
+          | Imm _ -> ([ Mov (src_size, src, Reg R10) ], Reg R10)
+          | _ -> ([], src)
+        in
+        if is_mem dst then
+          src_instrs
+          @ [
+              Movzx (src_size, dst_size, src', Reg R10);
+              Mov (dst_size, Reg R10, dst);
+            ]
+        else src_instrs @ [ Movzx (src_size, dst_size, src', dst) ]
+  (* quadword immediates beyond signed 32 bits need movabs into a register *)
+  | Mov (Quadword, Imm i, dst) when not (fits_signed32 i) ->
+      [ Mov (Quadword, Imm i, Reg R10); Mov (Quadword, Reg R10, dst) ]
+  (* narrow moves keep only the low bytes of the immediate (truncation) *)
+  | Mov (size, Imm i, dst) when not (fits_imm size i) ->
+      [ Mov (size, Imm (normalize_imm size i), dst) ]
   (* MOV instructions can not have two memory operand in same time. *)
-  | Mov (((Stack _ | Data _) as src), ((Stack _ | Data _) as dst)) ->
-      [ Mov (src, Reg R10); Mov (Reg R10, dst) ]
-  | Idiv (Imm i) -> [ Mov (Imm i, Reg R10); Idiv (Reg R10) ]
+  | Mov (size, ((Stack _ | Data _) as src), ((Stack _ | Data _) as dst)) ->
+      [ Mov (size, src, Reg R10); Mov (size, Reg R10, dst) ]
+  (* indirect memory operands: x86 allows at most one memory operand, and
+     the address register cannot be the destination of a load *)
+  | Mov (size, Mem r, dst) when is_mem dst ->
+      [ Mov (size, Mem r, Reg R11); Mov (size, Reg R11, dst) ]
+  | Mov (size, src, Mem r) when is_mem src ->
+      [ Mov (size, src, Reg R11); Mov (size, Reg R11, Mem r) ]
+  | Lea (src, dst) when is_mem dst ->
+      [ Lea (src, Reg R10); Mov (Quadword, Reg R10, dst) ]
+  | Idiv (size, Imm i) -> [ Mov (size, Imm i, Reg R10); Idiv (size, Reg R10) ]
+  | Div (size, Imm i) -> [ Mov (size, Imm i, Reg R10); Div (size, Reg R10) ]
+  (* quadword binary ops take sign-extended 32-bit immediates only *)
+  | Binary ({ size = Quadword; src = Imm i; _ } as r) when not (fits_signed32 i) ->
+      Mov (Quadword, Imm i, Reg R10)
+      :: fixup_instruction (Binary { r with src = Reg R10 })
+  | Binary { op = Mult; size; src; dst = (Stack _ | Data _) as dst } ->
+      [
+        Mov (size, dst, Reg R11);
+        Binary { op = Mult; size; src; dst = Reg R11 };
+        Mov (size, Reg R11, dst);
+      ]
   | Binary
       {
-        op = (Add | Sub | And | Or | Xor | Shl | Sar) as op;
+        op = (Add | Sub | And | Or | Xor | Shl | Sar | Shr) as op;
+        size;
         src = (Stack _ | Data _) as src;
         dst = (Stack _ | Data _) as dst;
       } ->
-      [ Mov (src, Reg R10); Binary { op; src = Reg R10; dst } ]
-  | Binary { op = Mult; src; dst = (Stack _ | Data _) as dst } ->
       [
-        Mov (dst, Reg R11);
-        Binary { op = Mult; src; dst = Reg R11 };
-        Mov (Reg R11, dst);
+        Mov (size, src, Reg R10);
+        Binary { op; size; src = Reg R10; dst };
       ]
-  | Cmp (((Stack _ | Data _) as src), ((Stack _ | Data _) as dst)) ->
-      [ Mov (src, Reg R10); Cmp (Reg R10, dst) ]
-  | Cmp (src, Imm i) -> [ Mov (Imm i, Reg R11); Cmp (src, Reg R11) ]
+  | Cmp (size, Imm i, dst) when size = Quadword && not (fits_signed32 i) ->
+      [ Mov (Quadword, Imm i, Reg R10); Cmp (size, Reg R10, dst) ]
+  | Cmp (size, ((Stack _ | Data _) as src), ((Stack _ | Data _) as dst)) ->
+      [ Mov (size, src, Reg R10); Cmp (size, Reg R10, dst) ]
+  | Cmp (size, src, Imm i) ->
+      [ Mov (size, Imm i, Reg R11); Cmp (size, src, Reg R11) ]
   | other -> [ other ]
 
 let fixup_tl = function

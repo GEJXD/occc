@@ -59,7 +59,12 @@ let occc_exe src (opt, regalloc) =
 
 let gcc_exe src =
   let exe = Filename.chop_extension src ^ ".gcc.exe" in
-  let _, code = run_capture "gcc" [ "-O0"; "-w"; src; "-o"; exe ] in
+  (* occc provides the stdint names built-in; the reference needs the header.
+     Force-include it so test sources can use the names without #include
+     (which occc's preprocessor would expand into unsupported typedefs). *)
+  let _, code =
+    run_capture "gcc" [ "-O0"; "-w"; "-include"; "stdint.h"; src; "-o"; exe ]
+  in
   if code <> 0 then failwith "gcc failed to compile reference";
   exe
 
@@ -109,6 +114,28 @@ int nl(void) { return putchar(10); }
 |}
 
 let prog body = prelude ^ "\nint main(void) {\n" ^ body ^ "\n}\n"
+
+(* printing helpers for the wide integer types *)
+let wide_helpers =
+  {|
+int print_ulong(unsigned long x) {
+    if (x >= 10UL) print_ulong(x / 10UL);
+    return putchar((int)(x % 10UL) + 48);
+}
+int print_long(long x) {
+    unsigned long m;
+    if (x < 0L) {
+        putchar(45);
+        m = (unsigned long)(-(x + 1L)) + 1UL;
+    } else {
+        m = (unsigned long)x;
+    }
+    return print_ulong(m);
+}
+|}
+
+let wide_prog body =
+  prelude ^ wide_helpers ^ "\nint main(void) {\n" ^ body ^ "\n}\n"
 
 (* ---------- differential programs ---------- *)
 
@@ -508,6 +535,639 @@ skip:
     nl();
     return 0;
 |} );
+    ( "long_arith",
+      wide_prog
+        {|
+    long a = 4294967296L;
+    long b = -1234567890123L;
+    print_long(a + b);
+    print_long(a * 3L);
+    print_long(b / 7L);
+    print_long(b % 7L);
+    print_long(a << 3);
+    print_long(b >> 5);
+    print_long(-9223372036854775807L - 1L);
+    print_long(9223372036854775807L);
+    print_int(a > b);
+    print_int(b < -1234567890122L);
+    nl();
+    return 0;
+|} );
+    ( "unsigned_arith",
+      wide_prog
+        {|
+    unsigned int u = 4294967295U;
+    unsigned long ul = 18446744073709551615UL;
+    print_int((int)(u / 2U));
+    print_int((int)(u % 7U));
+    print_int((int)(u >> 1));
+    print_ulong(ul / 3UL);
+    print_ulong(ul % 1000000007UL);
+    print_ulong(ul >> 32);
+    print_int(-1 < 1U);
+    print_int(-1L < 1UL);
+    print_int(1U > 0);
+    print_int(0xFFFFFFFFFFFFFFFFUL == 18446744073709551615UL);
+    print_int(~0U == 4294967295U);
+    nl();
+    return 0;
+|} );
+    ( "conversions",
+      wide_prog
+        {|
+    int i = -1;
+    unsigned int u = i;
+    long l = u;
+    unsigned long ul = l;
+    char c = 300;
+    signed char sc = -128;
+    unsigned char uc = 255;
+    print_int((int)u);
+    print_long(l);
+    print_ulong(ul);
+    print_int(c);
+    print_int(sc - 1);
+    print_int(uc + 1);
+    print_int((int)(long)uc);
+    i = l = uc = 66;
+    print_int(i); print_int((int)l); print_int(uc);
+    long big = 4294967296L;
+    print_int((int)big);
+    print_int((char)big);
+    print_int(1 ? 2L : 3);
+    print_long(1 ? 2 : 3L);
+    print_int('a');
+    nl();
+    return 0;
+|} );
+    ( "char_ops",
+      wide_prog
+        {|
+    char c = 'A';
+    unsigned char uc = '\xff';
+    signed char sc = '\x80';
+    print_int(c);
+    print_int(uc);
+    print_int(sc);
+    print_int(c + 32);
+    print_int('z' - 'a');
+    print_int(!c);
+    print_int(c == 65);
+    print_int(uc > sc);
+    c++;
+    print_int(c);
+    uc += 2;
+    print_int(uc);
+    sc--;
+    print_int(sc);
+    putchar(c); putchar('\n');
+    putchar('\t'); putchar('\\'); putchar('\''); putchar('\n');
+    print_int('\0');
+    print_int('\101');
+    print_int('\x4a');
+    nl();
+    return 0;
+|} );
+    ( "mixed_calls",
+      wide_prog
+        {|
+    print_long(mix(1000000000000L, 2UL, 3, 4U, 'a', 255, 7L, 1UL));
+    print_ulong(ret_ul(9223372036854775808UL));
+    print_int(ret_c('a'));
+    print_long(mix(0L, 18446744073709551615UL, 0, 0U, 0, 0, 0L, 0UL));
+    print_int(many_chars('a','b','c','d','e','f','g','h'));
+    nl();
+    return 0;
+|} );
+    ( "static_wide",
+      wide_prog
+        {|
+    print_long(get_gl());
+    print_ulong(get_gu());
+    print_int((int)gui);
+    print_int(gc);
+    print_int(guc);
+    print_long(sl);
+    print_int(bump_static());
+    print_int(bump_static());
+    nl();
+    return 0;
+|} );
+    ( "compound_wide",
+      wide_prog
+        {|
+    long l = 1000000000000L;
+    l += 5L; print_long(l);
+    l -= 1000000000005L; print_long(l);
+    l *= 3L; print_long(l);
+    l /= 7L; print_long(l);
+    l %= 1000L; print_long(l);
+    l <<= 20; print_long(l);
+    l >>= 10; print_long(l);
+    unsigned long ul = 18446744073709551615UL;
+    ul /= 10UL; print_ulong(ul);
+    ul %= 1000000007UL; print_ulong(ul);
+    ul >>= 4; print_ulong(ul);
+    int i = 5;
+    i += 4294967296L; print_int(i);
+    unsigned int u = 10U;
+    u -= 20U; print_int((int)u);
+    char c = 'a';
+    c += 3; print_int(c);
+    nl();
+    return 0;
+|} );
+    ( "switch_wide",
+      wide_prog
+        {|
+    long l = 4294967296L;
+    switch (l) { case 4294967296L: print_int(1); break; default: print_int(0); }
+    unsigned int u = 4294967295U;
+    switch (u) { case 4294967295U: print_int(2); break; default: print_int(0); }
+    char c = 'b';
+    switch (c) { case 'a': print_int(0); break; case 'b': print_int(3); break; default: print_int(0); }
+    switch (l) { case 1L: print_int(0); case 4294967296L: print_int(4); case 4294967297L: print_int(5); break; default: print_int(0); }
+    nl();
+    return 0;
+|} );
+    ( "incdec_wide",
+      wide_prog
+        {|
+    long l = 9223372036854775807L;
+    print_long(l++);
+    print_long(l);
+    print_long(++l);
+    print_long(l--);
+    print_long(--l);
+    unsigned long ul = 0UL;
+    print_ulong(ul--);
+    print_ulong(ul);
+    char c = 127;
+    print_int(c++);
+    print_int(c);
+    nl();
+    return 0;
+|} );
+    ( "fixed_width",
+      wide_prog
+        {|
+    int8_t i8 = -128;
+    uint8_t u8 = 255;
+    int16_t i16 = -32768;
+    uint16_t u16 = 65535;
+    int32_t i32 = -2147483647 - 1;
+    uint32_t u32 = 4294967295U;
+    int64_t i64 = -9223372036854775807L - 1L;
+    uint64_t u64 = 18446744073709551615UL;
+    print_int(i8); print_int(u8);
+    print_int(i16); print_int(u16);
+    print_int(i32 / 2); print_int((int)u32);
+    print_long(i64); print_ulong(u64);
+    i8 -= 1; print_int(i8);
+    u8 += 1; print_int(u8);
+    i16 -= 1; print_int(i16);
+    u16 += 1; print_int(u16);
+    short s = 30000;
+    print_int(s + s);
+    unsigned short us = 60000;
+    print_int(us + us);
+    print_int(s >> 2);
+    print_int(us >> 2);
+    print_int((int16_t)(s + s));
+    int64_t big = 4294967296L;
+    print_int((int16_t)big);
+    print_int((uint8_t)big);
+    print_int((int32_t)big);
+    print_long((int64_t)u16);
+    print_ulong((uint64_t)i16);
+    print_int(add16(i16, 1));
+    print_long(id64(i64));
+    print_int(many_short(1,2,3,4,5,6,7,8));
+    print_int(get_static16());
+    nl();
+    return 0;
+|} );
+    ( "ptr_basic",
+      prog
+        {|
+    int x = 10; int y = 20;
+    int *p = &x;
+    *p = 42;
+    print_int(x);
+    swap(&x, &y);
+    print_int(x); print_int(y);
+    int **pp = &p;
+    **pp = 7;
+    print_int(x);
+    print_int(*p);
+    *p = x + 1;
+    print_int(x);
+    int *q = &y;
+    print_int(p == q);
+    print_int(p != q);
+    print_int(p == &x);
+    int *n = 0;
+    print_int(n == 0);
+    print_int(n != p);
+    n = p;
+    print_int(*n);
+    nl();
+    return 0;
+|} );
+    ( "ptr_arith",
+      wide_prog
+        {|
+    int x = 11;
+    int *p = &x;
+    p += 1;
+    p -= 1;
+    print_int(*p);
+    print_int((int)((&x + 1) - &x));
+    print_int((int)(&x - &x));
+    int n = 3;
+    int *r = p + n;
+    r = r - n;
+    print_int(*r);
+    print_int((int)(r - p));
+    long l = 1234567890123L;
+    long *lp = &l;
+    lp += 2; lp -= 2;
+    print_long(*lp);
+    print_int((int)((&l + 1) - &l));
+    char c = 'z';
+    char *cp = &c;
+    cp += 1; cp -= 1;
+    putchar(*cp); putchar(10);
+    char *bx = (char *)&x;
+    bx = bx + 4;
+    print_int((int)(bx - (char *)&x));
+    print_int((int)((char *)&l + 8 - (char *)&l));
+    p++;
+    print_int((int)(p - &x));
+    p--;
+    print_int(*p);
+    ++p; --p;
+    print_int(*p);
+    print_int(*p++);
+    print_int((int)(p - &x));
+    p--;
+    nl();
+    return 0;
+|} );
+    ( "ptr_calls",
+      wide_prog
+        {|
+    print_int(deref_add(&x, 5));
+    print_int(*inc_ptr(&x));
+    print_long(sum_longs(&a, &b, &c, &d, &e, &f, &g, &h));
+    int *q = get_ptr();
+    print_int(*q);
+    void_test();
+    print_int(x);
+    nl();
+    return 0;
+|} );
+    ( "ptr_alias",
+      prog
+        {|
+    int x = 1;
+    int *p = &x;
+    int a = x;
+    *p = 2;
+    print_int(a);
+    print_int(x);
+    int y = 5;
+    int *q = &y;
+    y = 6;
+    print_int(*q);
+    *q = 7;
+    print_int(y);
+    print_int(gs);
+    int t = gs;
+    static_test();
+    print_int(t);
+    print_int(gs);
+    int z = 10;
+    int *r = &z;
+    z = 20;
+    print_int(*r);
+    nl();
+    return 0;
+|} );
+    ( "void_sizeof",
+      prog
+        {|
+    print_int((int)sizeof(char));
+    print_int((int)sizeof(short));
+    print_int((int)sizeof(int));
+    print_int((int)sizeof(long));
+    print_int((int)sizeof(unsigned long));
+    print_int((int)sizeof(int *));
+    print_int((int)sizeof(char *));
+    int x = 5;
+    print_int((int)sizeof(x));
+    print_int((int)sizeof(x + 1));
+    print_int((int)sizeof('a'));
+    print_int((int)sizeof(1L));
+    print_int((int)sizeof(&x));
+    print_int(+x);
+    print_int(+(x - 10));
+    switch (sizeof(int)) { case 4: print_int(1); break; default: print_int(0); }
+    print_int(static_size);
+    void_fn();
+    no_ret();
+    print_int(x);
+    nl();
+    return 0;
+|} );
+    ( "array_basic",
+      prog
+        {|
+    int a[5] = {10, 20, 30, 40, 50};
+    int s = 0;
+    for (int i = 0; i < 5; i++) s += a[i];
+    print_int(s);
+    a[2] = 99;
+    print_int(a[2]);
+    print_int((int)sizeof(a));
+    int b[] = {1, 2, 3, 4};
+    print_int((int)sizeof(b));
+    print_int(b[3]);
+    int z[3] = {1};
+    print_int(z[0]); print_int(z[1]); print_int(z[2]);
+    nl();
+    return 0;
+|} );
+    ( "array_2d",
+      prog
+        {|
+    int m[2][3] = {{1,2,3},{4,5,6}};
+    print_int(m[1][2]);
+    print_int(m[0][0] + m[1][1]);
+    int flat[2][3] = {1,2,3,4,5,6};
+    print_int(flat[1][0]);
+    print_int((int)sizeof(m));
+    int sum = 0;
+    for (int i = 0; i < 2; i++)
+        for (int j = 0; j < 3; j++)
+            sum += m[i][j];
+    print_int(sum);
+    nl();
+    return 0;
+|} );
+    ( "array_decay",
+      prog
+        {|
+    int a[4] = {5, 6, 7, 8};
+    print_int(sum_arr(a, 4));
+    print_int(sum_arr(&a[1], 3));
+    int *p = a;
+    print_int(*(p + 2));
+    print_int((int)(&a[3] - &a[0]));
+    print_int((int)(p - a));
+    nl();
+    return 0;
+|} );
+    ( "string_literal",
+      prog
+        {|
+    char *s = "hello";
+    print_int(s[1]);
+    print_int(s[4]);
+    char arr[] = "abc";
+    print_int((int)sizeof(arr));
+    print_int(arr[2]);
+    char *cat = "ab" "cd";
+    print_int(cat[3]);
+    char esc[] = "a\nb\tc";
+    print_int(esc[1]); print_int(esc[3]);
+    print_int(str_len("hello"));
+    nl();
+    return 0;
+|} );
+    ( "struct_basic",
+      prog
+        {|
+    struct P { int x; int y; };
+    struct P p = {3, 4};
+    print_int(p.x + p.y);
+    struct P q = p;
+    q.x = 100;
+    print_int(p.x); print_int(q.x);
+    print_int((int)sizeof(struct P));
+    struct P r;
+    r.x = 1; r.y = 2;
+    print_int(r.x + r.y);
+    nl();
+    return 0;
+|} );
+    ( "struct_pointer",
+      prog
+        {|
+    struct Inner { int a; int b; };
+    struct Outer { struct Inner in; int c; };
+    struct Outer o = {{1, 2}, 3};
+    struct Outer *po = &o;
+    print_int(po->in.a + po->in.b + po->c);
+    po->c = 99;
+    print_int(o.c);
+    print_int((int)sizeof(struct Outer));
+    struct Inner *pi = &o.in;
+    pi->a = 7;
+    print_int(o.in.a);
+    nl();
+    return 0;
+|} );
+    ( "struct_array",
+      prog
+        {|
+    struct P { int x; int y; };
+    struct P arr[2] = {{1,2},{3,4}};
+    print_int(arr[1].x + arr[1].y);
+    arr[0].x = 10;
+    print_int(arr[0].x);
+    struct WithArr { int id; char name[4]; };
+    struct WithArr w = {7, "xyz"};
+    print_int(w.id); print_int(w.name[1]);
+    print_int((int)sizeof(struct WithArr));
+    nl();
+    return 0;
+|} );
+    ( "struct_pass",
+      wide_prog
+        {|
+    struct S8 a = mk8(1, 2);
+    print_int(use8(a));
+    struct S12 b = mk12(1, 2, 3);
+    print_int(use12(b));
+    struct S16 c = mk16(10L, 20L);
+    print_long(use16(c));
+    struct S24 d = mk24(100L, 200L, 300L);
+    print_long(use24(d));
+    print_int(mixed(5, a, 7));
+    print_int(mk8(8, 9).b);
+    print_int(use8(mk8(3, 4)));
+    nl();
+    return 0;
+|} );
+    ( "global_aggregate",
+      prog
+        {|
+    print_int(garr[0] + garr[2]);
+    print_int(gmsg[0]);
+    print_int(gp[0]); print_int(gp[7]);
+    garr[1] = 42;
+    print_int(get_garr1());
+    print_int(counter_arr());
+    print_int(counter_arr());
+    print_int(gstruct.x + gstruct.y);
+    nl();
+    return 0;
+|} );
+    ( "typedef_basic",
+      prog
+        {|
+    typedef int myint;
+    typedef myint *intptr;
+    typedef struct Pt { int x; int y; } Point;
+    myint a = 5;
+    intptr p = &a;
+    Point pt = {3, 4};
+    print_int(a); print_int(*p); print_int(pt.x + pt.y);
+    myint arr[3] = {1, 2, 3};
+    print_int(arr[1]);
+    print_int((int)sizeof(myint));
+    nl();
+    return 0;
+|} );
+    ( "typedef_scope",
+      prog
+        {|
+    typedef int T;
+    T a = 1;
+    print_int(a);
+    { typedef long T; T b = 2; print_int((int)b); }
+    T c = 3;
+    print_int(c);
+    { int T = 4; print_int(T); }
+    T d = 5;
+    print_int(d);
+    nl();
+    return 0;
+|} );
+    ( "enum_basic",
+      prog
+        {|
+    enum Color { RED, GREEN = 5, BLUE };
+    enum { TEN = 10, ELEVEN, TWELVE };
+    enum Color c = BLUE;
+    print_int(c);
+    print_int(RED + GREEN + BLUE);
+    print_int(TEN + ELEVEN + TWELVE);
+    switch (c) {
+        case RED: print_int(0); break;
+        case BLUE: print_int(2); break;
+        default: print_int(9); break;
+    }
+    int arr[TWELVE];
+    arr[11] = 7;
+    print_int(arr[11]);
+    nl();
+    return 0;
+|} );
+    ( "enum_scope",
+      prog
+        {|
+    enum { VAL = 100 };
+    print_int(VAL);
+    { int VAL = 5; print_int(VAL); }
+    print_int(VAL);
+    nl();
+    return 0;
+|} );
+    ( "func_ptr_basic",
+      prog
+        {|
+    int (*u)(int) = &inc;
+    print_int(u(3));
+    print_int((*u)(4));
+    int (*b)(int, int) = &add;
+    print_int(b(2, 3));
+    int (*noamp)(int) = dbl;
+    print_int(noamp(5));
+    nl();
+    return 0;
+|} );
+    ( "func_ptr_typedef",
+      prog
+        {|
+    typedef int (*unary)(int);
+    unary u = &inc;
+    print_int(apply(u, 10));
+    unary table[2];
+    table[0] = &inc;
+    table[1] = &dbl;
+    print_int(table[0](7));
+    print_int(table[1](7));
+    nl();
+    return 0;
+|} );
+    ( "func_ptr_advanced",
+      prog
+        {|
+    print_int(get_op(0)(5));
+    print_int(get_op(1)(5));
+    struct Holder h;
+    h.f = &inc;
+    h.tag = 9;
+    print_int(h.f(1)); print_int(h.tag);
+    unary n = 0;
+    if (n == 0) print_int(1);
+    unary m = &inc;
+    if (m != 0) print_int(2);
+    if (m == &inc) print_int(3);
+    unary sel = (1 ? &inc : &dbl);
+    print_int(sel(4));
+    void *vp = (void *)&inc;
+    unary back = (unary)vp;
+    print_int(back(6));
+    print_int((int)sizeof(unary));
+    nl();
+    return 0;
+|} );
+    ( "declarator_ptr_array",
+      prog
+        {|
+    int (*p)[3] = &da;
+    print_int((*p)[1]);
+    int x = 1; int y = 2; int z = 3;
+    int *ap[3];
+    ap[0] = &x; ap[1] = &y; ap[2] = &z;
+    print_int(*ap[0] + *ap[1] + *ap[2]);
+    print_int((*p)[0] + (*p)[2]);
+    nl();
+    return 0;
+|} );
+    ( "func_ptr_many_args",
+      prog
+        {|
+    int (*fp)(int, int, int, int, int, int, int, int, int, int) = &sum10;
+    print_int(fp(1, 2, 3, 4, 5, 6, 7, 8, 9, 10));
+    print_int((*fp)(10, 20, 30, 40, 50, 60, 70, 80, 90, 100));
+    nl();
+    return 0;
+|} );
+    ( "func_ptr_sret",
+      wide_prog
+        {|
+    struct Big (*fp)(long) = &mkbig;
+    struct Big r = fp(10L);
+    print_long(r.a + r.b + r.c);
+    struct Big q = (*fp)(100L);
+    print_long(q.a + q.b + q.c);
+    nl();
+    return 0;
+|} );
   ]
 
 (* Helper declarations/definitions injected for specific programs. *)
@@ -536,6 +1196,100 @@ let extra_decls =
       "int is_odd(int n);\n\
        int is_even(int n) { if (n == 0) return 1; return is_odd(n - 1); }\n\
        int is_odd(int n) { if (n == 0) return 0; return is_even(n - 1); }\n" );
+    ( "mixed_calls",
+      "long mix(long a, unsigned long b, int c, unsigned int d, char e, unsigned char f, long g, unsigned long h) {\n\
+      \    return a + (long)b + c + (long)d + e + f + g + (long)h;\n\
+       }\n\
+       unsigned long ret_ul(unsigned long x) { return x * 2UL; }\n\
+       char ret_c(char c) { return c + 1; }\n\
+       int many_chars(char a, char b, char c, char d, char e, char f, char g, char h) {\n\
+      \    return a + b + c + d + e + f + g + h;\n\
+       }\n" );
+    ( "static_wide",
+      "long gl = -9223372036854775807L - 1L;\n\
+       unsigned long gu = 18446744073709551615UL;\n\
+       unsigned int gui = 4294967295U;\n\
+       char gc = 'Z';\n\
+       unsigned char guc = 255;\n\
+       static long sl = 1L << 40;\n\
+       long get_gl(void) { return gl; }\n\
+       unsigned long get_gu(void) { return gu; }\n\
+       int bump_static(void) { static unsigned long n = 18446744073709551614UL; n = n + 2UL; return (int)n; }\n" );
+    ( "fixed_width",
+      "int16_t add16(int16_t a, int16_t b) { return a + b; }\n\
+       int64_t id64(int64_t x) { return x; }\n\
+       int many_short(short a, short b, short c, short d, short e, short f, short g, short h) {\n\
+      \    return a+b+c+d+e+f+g+h;\n\
+       }\n\
+       int get_static16(void) { static uint16_t n = 65535; n = n + 1; return n; }\n" );
+    ( "ptr_basic",
+      "void swap(int *a, int *b) { int t = *a; *a = *b; *b = t; }\n" );
+    ( "ptr_calls",
+      "int x = 100;\n\
+       long a=1L; long b=2L; long c=3L; long d=4L; long e=5L; long f=6L; long g=7L; long h=8L;\n\
+       int deref_add(int *p, int n) { return *p + n; }\n\
+       int *inc_ptr(int *p) { *p += 1; return p; }\n\
+       long sum_longs(long *a, long *b, long *c, long *d, long *e, long *f, long *g, long *h) {\n\
+      \    return *a+*b+*c+*d+*e+*f+*g+*h;\n\
+       }\n\
+       int *get_ptr(void) { return &x; }\n\
+       void void_test(void) { x = 999; return; }\n" );
+    ( "ptr_alias",
+      "int gs = 0;\n\
+       void static_test(void) { int *p = &gs; *p = 42; }\n" );
+    ( "void_sizeof",
+      "int static_size = sizeof(long);\n\
+       void void_fn(void) { return; }\n\
+       void no_ret(void) { int z = 1; }\n" );
+    ( "array_decay",
+      "int sum_arr(int *a, int n) { int s = 0; for (int i = 0; i < n; i++) s += a[i]; return s; }\n" );
+    ( "string_literal",
+      "int str_len(char *s) { int n = 0; while (s[n]) n++; return n; }\n" );
+    ( "struct_pass",
+      "struct S8 { int a; int b; };\n\
+       struct S12 { int a; int b; int c; };\n\
+       struct S16 { long a; long b; };\n\
+       struct S24 { long a; long b; long c; };\n\
+       struct S8 mk8(int a, int b) { struct S8 r = {a, b}; return r; }\n\
+       struct S12 mk12(int a, int b, int c) { struct S12 r = {a, b, c}; return r; }\n\
+       struct S16 mk16(long a, long b) { struct S16 r = {a, b}; return r; }\n\
+       struct S24 mk24(long a, long b, long c) { struct S24 r = {a, b, c}; return r; }\n\
+       int use8(struct S8 p) { return p.a + p.b; }\n\
+       int use12(struct S12 p) { return p.a + p.b + p.c; }\n\
+       long use16(struct S16 p) { return p.a + p.b; }\n\
+       long use24(struct S24 p) { return p.a + p.b + p.c; }\n\
+       int mixed(int x, struct S8 p, int y) { return x + p.a + p.b + y; }\n" );
+    ( "global_aggregate",
+      "int garr[3] = {10, 20, 30};\n\
+       char gmsg[] = \"global\";\n\
+       char *gp = \"global_ptr\";\n\
+       struct GS { int x; int y; };\n\
+       struct GS gstruct = {5, 6};\n\
+       int get_garr1(void) { return garr[1]; }\n\
+       int counter_arr(void) { static int acc[2] = {1, 2}; acc[0] += acc[1]; return acc[0]; }\n" );
+    ( "func_ptr_basic",
+      "int inc(int x) { return x + 1; }\n\
+       int dbl(int x) { return x * 2; }\n\
+       int add(int a, int b) { return a + b; }\n" );
+    ( "func_ptr_typedef",
+      "int inc(int x) { return x + 1; }\n\
+       int dbl(int x) { return x * 2; }\n\
+       int apply(int (*f)(int), int x) { return f(x); }\n" );
+    ( "func_ptr_advanced",
+      "int inc(int x) { return x + 1; }\n\
+       int dbl(int x) { return x * 2; }\n\
+       typedef int (*unary)(int);\n\
+       unary get_op(int w) { if (w == 0) return &inc; return &dbl; }\n\
+       struct Holder { unary f; int tag; };\n" );
+    ( "declarator_ptr_array",
+      "int da[3] = {10, 20, 30};\n" );
+    ( "func_ptr_many_args",
+      "int sum10(int a, int b, int c, int d, int e, int f, int g, int h, int i, int j) {\n\
+      \    return a+b+c+d+e+f+g+h+i+j;\n\
+       }\n" );
+    ( "func_ptr_sret",
+      "struct Big { long a; long b; long c; };\n\
+       struct Big mkbig(long x) { struct Big r = {x, x+1, x+2}; return r; }\n" );
   ]
 
 let programs =
@@ -551,15 +1305,15 @@ let lex_tokens s = Lexer.lexer s |> List.map (fun t -> t.Tokens.token)
 
 let test_lexer _ =
   assert_equal
-    Tokens.[ KWInt; Identifier "x"; EqualSign; Constant 255; Semicolon ]
+    Tokens.[ KWInt; Identifier "x"; EqualSign; Constant (255L, Types.Int); Semicolon ]
     (lex_tokens "int x = 0xFF;");
-  assert_equal Tokens.[ Constant 8 ] (lex_tokens "010");
-  assert_equal Tokens.[ Constant 0 ] (lex_tokens "0");
+  assert_equal Tokens.[ Constant (8L, Types.Int) ] (lex_tokens "010");
+  assert_equal Tokens.[ Constant (0L, Types.Int) ] (lex_tokens "0");
   assert_equal
-    Tokens.[ KWInt; Identifier "y"; EqualSign; Constant 1; Semicolon ]
+    Tokens.[ KWInt; Identifier "y"; EqualSign; Constant (1L, Types.Int); Semicolon ]
     (lex_tokens "int y = 1; // comment\n");
   assert_equal
-    Tokens.[ Constant 2 ] (lex_tokens "/* block\ncomment */ 2");
+    Tokens.[ Constant (2L, Types.Int) ] (lex_tokens "/* block\ncomment */ 2");
   (* locations *)
   let toks = Lexer.lexer ~file:"t.c" "int\n  x;" in
   let x_pos = (List.nth toks 1).Tokens.pos in
@@ -574,64 +1328,129 @@ let test_lex_errors _ =
     try ignore (Lexer.lexer "08"); false
     with Lexer.LexError _ -> true)
 
+let test_lexer_types _ =
+  let c s =
+    match lex_tokens s with
+    | [ Tokens.Constant (v, t) ] -> (v, t)
+    | _ -> failwith ("bad constant: " ^ s)
+  in
+  assert_equal (2147483648L, Types.Long) (c "2147483648");
+  assert_equal (4294967295L, Types.UInt) (c "0xFFFFFFFF");
+  assert_equal (4294967295L, Types.UInt) (c "4294967295U");
+  assert_equal (Int64.min_int, Types.ULong) (c "0x8000000000000000");
+  assert_equal (-1L, Types.ULong) (c "18446744073709551615UL");
+  assert_equal (-1L, Types.ULong) (c "18446744073709551615lu");
+  assert_equal (Int64.max_int, Types.Long) (c "9223372036854775807L");
+  assert_equal (10L, Types.ULong) (c "10UL");
+  assert_equal (10L, Types.ULong) (c "10LU");
+  assert_equal (255L, Types.UInt) (c "0xFFu");
+  assert_equal (97L, Types.Int) (c "'a'");
+  assert_equal (10L, Types.Int) (c "'\\n'");
+  assert_equal (0L, Types.Int) (c "'\\0'");
+  assert_equal (65L, Types.Int) (c "'\\x41'");
+  assert_equal (65L, Types.Int) (c "'\\101'");
+  assert_equal (39L, Types.Int) (c "'\\''");
+  let lex_err s =
+    try ignore (Lexer.lexer s); false with Lexer.LexError _ -> true
+  in
+  assert_bool "decimal beyond long" (lex_err "9223372036854775808");
+  assert_bool "long long suffix" (lex_err "1LL");
+  assert_bool "beyond 64 bits" (lex_err "0x1FFFFFFFFFFFFFFFF");
+  assert_bool "empty char" (lex_err "''");
+  assert_bool "multi char" (lex_err "'ab'");
+  assert_bool "bad suffix" (lex_err "1x");
+  assert_equal
+    [ Tokens.FixedWidthType ("int32_t", Types.Int) ]
+    (lex_tokens "int32_t");
+  assert_equal
+    [ Tokens.FixedWidthType ("uint64_t", Types.ULong) ]
+    (lex_tokens "uint64_t");
+  assert_equal [ Tokens.KWShort ] (lex_tokens "short")
+
 let test_const_eval _ =
   let e s =
     let src = "int f(void){ return " ^ s ^ "; }" in
     match Parser.parser (Lexer.lexer src) with
     | Ast.Program
-        [ Ast.FunDecl { body = Some (Ast.Block [ Ast.S (Ast.Return e) ]); _ } ]
+        [ Ast.FunDecl { body = Some (Ast.Block [ Ast.S (Ast.Return (Some e)) ]); _ } ]
       ->
         Const_eval.eval e
     | _ -> failwith "bad test expr"
   in
-  assert_equal (Some 14) (e "2 + 3 * 4");
-  assert_equal (Some (-5)) (e "-5");
-  assert_equal (Some 1) (e "5 > 3");
-  assert_equal (Some 8) (e "1 << 3");
+  assert_equal (Some (14L, Types.Int)) (e "2 + 3 * 4");
+  assert_equal (Some (-5L, Types.Int)) (e "-5");
+  assert_equal (Some (1L, Types.Int)) (e "5 > 3");
+  assert_equal (Some (8L, Types.Int)) (e "1 << 3");
   assert_equal None (e "1 / 0");
-  assert_equal (Some 3) (e "0 ? 1 : 3")
+  assert_equal (Some (3L, Types.Int)) (e "0 ? 1 : 3");
+  assert_equal (Some (2147483647L, Types.UInt)) (e "4294967295U / 2U");
+  assert_equal (Some (0L, Types.Int)) (e "-1L < 1UL");
+  assert_equal (Some (2147483648L, Types.Long)) (e "2147483647L + 1L");
+  assert_equal (Some (98L, Types.Int)) (e "'a' + 1");
+  assert_equal (Some (-128L, Types.SChar)) (e "(signed char)128");
+  assert_equal (Some (4294967295L, Types.UInt)) (e "(unsigned int)-1");
+  assert_equal (Some (4464L, Types.Short)) (e "(int16_t)70000");
+  assert_equal (Some (65535L, Types.UShort)) (e "(uint16_t)-1");
+  assert_equal (Some (60000L, Types.Int)) (e "(short)30000 + (short)30000")
+  ;
+  assert_equal (Some (4L, Types.ULong)) (e "sizeof(int)");
+  assert_equal (Some (1L, Types.ULong)) (e "sizeof(char)");
+  assert_equal (Some (2L, Types.ULong)) (e "sizeof(short)");
+  assert_equal (Some (8L, Types.ULong)) (e "sizeof(long)");
+  assert_equal (Some (8L, Types.ULong)) (e "sizeof(int*)");
+  assert_equal (Some (4L, Types.ULong)) (e "sizeof(2 + 3)")
 
 let test_fold _ =
   let open Tacky in
+  Symbols.reset ();
+  Symbols.add_automatic_var "t" ~t:Types.Int;
+  Symbols.add_automatic_var "x" ~t:Types.Int;
   let body =
     [
-      Binary { op = Add; src1 = Constant 2; src2 = Constant 3; dst = Var "t" };
+      Binary
+        {
+          op = Add;
+          src1 = Constant (2L, Types.Int);
+          src2 = Constant (3L, Types.Int);
+          dst = Var "t";
+        };
       Copy { src = Var "t"; dst = Var "x" };
-      Return (Var "x");
+      Return (Some (Var "x"));
     ]
   in
   let folded = Tacky_opt.fold_constants body in
   assert_equal
-    [ Copy { src = Constant 5; dst = Var "t" };
+    [ Copy { src = Constant (5L, Types.Int); dst = Var "t" };
       Copy { src = Var "t"; dst = Var "x" };
-      Return (Var "x") ]
+      Return (Some (Var "x")) ]
     folded;
   let optimized = Tacky_opt.optimize_body body in
-  assert_equal [ Return (Constant 5) ] optimized
+  assert_equal [ Return (Some (Constant (5L, Types.Int))) ] optimized
 
 let test_unreachable _ =
   let open Tacky in
   let body =
     [
       Jump "L";
-      Copy { src = Constant 2; dst = Var "dead" };
+      Copy { src = Constant (2L, Types.Int); dst = Var "dead" };
       Label "L";
-      Copy { src = Constant 3; dst = Var "live" };
-      Return (Var "live");
+      Copy { src = Constant (3L, Types.Int); dst = Var "live" };
+      Return (Some (Var "live"));
     ]
   in
   assert_equal
-    [ Copy { src = Constant 3; dst = Var "live" }; Return (Var "live") ]
+    [ Copy { src = Constant (3L, Types.Int); dst = Var "live" }; Return (Some (Var "live")) ]
     (Tacky_opt.eliminate_unreachable body)
 
 let test_semantic_errors _ =
   let validate src =
     Symbols.reset ();
     Unique_ids.reset ();
+    Types.reset_structs ();
     let ast = Parser.parser (Lexer.lexer src) in
     let resolved = Resolve.resolve ast in
     let labeled = Label_loops.label_loops resolved in
-    Typecheck.typecheck labeled
+    ignore (Typecheck.typecheck labeled)
   in
   assert_bool "undefined label" (
     try validate "int main(void){ goto nope; return 0; }"; false
@@ -649,6 +1468,130 @@ let test_semantic_errors _ =
     try validate "int main(void){ case 1: return 0; }"; false
     with Failure _ -> true)
 
+let test_type_errors _ =
+  let validate src =
+    Symbols.reset ();
+    Unique_ids.reset ();
+    Types.reset_structs ();
+    let ast = Parser.parser (Lexer.lexer src) in
+    let resolved = Resolve.resolve ast in
+    let labeled = Label_loops.label_loops resolved in
+    ignore (Typecheck.typecheck labeled)
+  in
+  assert_bool "conflicting variable types" (
+    try validate "int x; long x; int main(void){ return 0; }"; false
+    with Failure _ -> true);
+  assert_bool "conflicting function types" (
+    try validate "int f(void); long f(void); int main(void){ return 0; }"; false
+    with Failure _ -> true);
+  assert_bool "conflicting param types" (
+    try validate "int f(int x); int f(long x); int main(void){ return 0; }"; false
+    with Failure _ -> true);
+  assert_bool "duplicate case after conversion" (
+    try
+      validate
+        "int main(void){ unsigned int u = 0; switch(u){ case -1: break; case 4294967295U: break; } return 0; }";
+      false
+    with Failure _ -> true);
+  let parse_err src =
+    try ignore (Parser.parser (Lexer.lexer src)); false
+    with Parser.ParserError _ -> true
+  in
+  assert_bool "long long" (parse_err "long long x;");
+  assert_bool "signed unsigned" (parse_err "unsigned signed int x;");
+  assert_bool "char int" (parse_err "char int x;");
+  assert_bool "double int" (parse_err "int int x;");
+  assert_bool "unsigned int32_t" (parse_err "unsigned int32_t x;");
+  assert_bool "int32_t int" (parse_err "int32_t int x;");
+  assert_bool "short long" (parse_err "short long x;");
+  assert_bool "short short" (parse_err "short short x;")
+  ;
+  assert_bool "deref non-pointer" (
+    try validate "int main(void){ int x = 0; return *x; }"; false
+    with Failure _ -> true);
+  assert_bool "addr of non-lvalue" (
+    try validate "int main(void){ int *p = &5; return 0; }"; false
+    with Failure _ -> true);
+  assert_bool "return; in non-void" (
+    try validate "int main(void){ return; }"; false
+    with Failure _ -> true);
+  assert_bool "return value in void" (
+    try validate "void f(void){ return 1; } int main(void){ return 0; }"; false
+    with Failure _ -> true);
+  assert_bool "add pointers" (
+    try
+      validate
+        "int main(void){ int x; int *p = &x; int *q = &x; return p + q; }";
+      false
+    with Failure _ -> true);
+  assert_bool "int to pointer" (
+    try validate "int main(void){ int *p = 5; return 0; }"; false
+    with Failure _ -> true);
+  assert_bool "pointer to int" (
+    try
+      validate "int main(void){ int x = 0; int *p = &x; int y = p; return 0; }";
+      false
+    with Failure _ -> true);
+  assert_bool "void parameter" (
+    try validate "void f(void x); int main(void){ return 0; }"; false
+    with Failure _ -> true);
+  assert_bool "switch on pointer" (
+    try
+      validate
+        "int main(void){ int x; int *p = &x; switch(p){ case 0: break; } return 0; }";
+      false
+    with Failure _ -> true);
+  assert_bool "sizeof void" (
+    try validate "int main(void){ return sizeof(void); }"; false
+    with Failure _ -> true);
+  assert_bool "void variable" (parse_err "void x;");
+  assert_bool "void value" (
+    try
+      validate "void f(void); int main(void){ return f(); }";
+      false
+    with Failure _ -> true)
+  ;
+  assert_bool "array assignment" (
+    try validate "int main(void){ int a[2]; int b[2]; a = b; return 0; }"; false
+    with Failure _ -> true);
+  assert_bool "member of non-struct" (
+    try validate "int main(void){ int x = 0; return x.foo; }"; false
+    with Failure _ -> true);
+  assert_bool "unknown member" (
+    try validate "struct P { int x; }; int main(void){ struct P p; return p.y; }"; false
+    with Failure _ -> true);
+  assert_bool "incomplete array" (
+    try validate "int main(void){ int a[]; return 0; }"; false
+    with Failure _ -> true);
+  assert_bool "subscript non-pointer" (
+    try validate "int main(void){ int x = 0; return x[0]; }"; false
+    with Failure _ -> true);
+  assert_bool "negative array size" (parse_err "int a[-1];");
+  assert_bool "vla" (parse_err "int main(void){ int n = 3; int a[n]; return 0; }");
+  assert_bool "typedef redefinition different type"
+    (parse_err "typedef int T; typedef long T; int main(void){ return 0; }");
+  assert_bool "typedef redeclared as variable"
+    (parse_err "typedef int T; int T; int main(void){ return 0; }");
+  assert_bool "enum value out of int range"
+    (parse_err "enum { X = 2147483648 }; int main(void){ return 0; }");
+  assert_bool "array of functions" (parse_err "int a[3](int); int main(void){ return 0; }");
+  assert_bool "function returning array" (parse_err "int f(void)[3]; int main(void){ return 0; }");
+  assert_bool "function pointer arithmetic" (
+    try validate "int f(int); int main(void){ int (*p)(int) = &f; p = p + 1; return 0; }"; false
+    with Failure _ -> true);
+  assert_bool "call non-function" (
+    try validate "int main(void){ int x = 0; return x(1); }"; false
+    with Failure _ -> true);
+  assert_bool "incompatible function pointer assignment" (
+    try validate "int f(int); long g(long); int main(void){ int (*p)(int) = &g; return 0; }"; false
+    with Failure _ -> true);
+  assert_bool "function pointer to object pointer implicit" (
+    try validate "int f(int); int main(void){ int (*p)(int) = &f; void *v = p; return 0; }"; false
+    with Failure _ -> true);
+  assert_bool "sizeof function" (
+    try validate "int f(void); int main(void){ return sizeof(f); }"; false
+    with Failure _ -> true)
+
 (* ---------- suite ---------- *)
 
 let () =
@@ -662,4 +1605,6 @@ let () =
            "fold" >:: test_fold;
            "unreachable" >:: test_unreachable;
            "semantic_errors" >:: test_semantic_errors;
+           "lexer_types" >:: test_lexer_types;
+           "type_errors" >:: test_type_errors;
          ])

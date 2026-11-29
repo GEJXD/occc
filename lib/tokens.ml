@@ -3,17 +3,33 @@
 type t =
   (* tokens with contents *)
   | Identifier of string
-  | Constant of int
+  | Constant of Int64.t * Types.t
+  (* fixed-width alias (int32_t, uint64_t, ...): spelling and underlying type *)
+  | FixedWidthType of string * Types.t
+  (* string literal: decoded bytes (no terminating NUL stored here) *)
+  | StringLiteral of string
   (* Keywords *)
   | KWInt
+  | KWLong
+  | KWUnsigned
+  | KWSigned
+  | KWChar
+  | KWShort
   | KWReturn
   | KWVoid
+  | KWStruct
+  | KWEnum
+  | KWTypedef
   (* punctuations *)
   | OpenParen
   | CloseParen
   | OpenBrace
   | CloseBrace
   | Semicolon
+  | OpenBracket (* [ *)
+  | CloseBracket (* ] *)
+  | Dot (* . *)
+  | Arrow (* -> *)
   (* unary operators *)
   | Tilde
   | Hyphen
@@ -75,6 +91,8 @@ type t =
   | KWSwitch
   | KWCase
   | KWDefault
+  (* sizeof *)
+  | KWSizeof
 [@@deriving show]
 (* ppx extension, construct a t.pp *)
 

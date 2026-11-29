@@ -1,6 +1,10 @@
 (* Tentative: no initializer tentative variable Initial: variable definitions
    with an NoInitializer NoInitializer: extern variables *)
-type initial_value = Tentative | Initial of int | NoInitializer
+type initial_value =
+  | Tentative
+  | Initial of Int64.t
+  | NoInitializer
+  | AggregateInit of Types.static_init list
 
 type identifier_attrs =
   | FunAttr of { defined : bool; global : bool; stack_frame_size : int }
@@ -13,8 +17,16 @@ type entry = { t : Types.t; attrs : identifier_attrs }
 
 let (symbol_table : (string, entry) Hashtbl.t) = Hashtbl.create 20
 
-(* Clear the table; used between compilations (tests, multi-file driver). *)
-let reset () = Hashtbl.reset symbol_table
+(* Variables whose address is taken must live in memory, never registers. *)
+let address_taken : (string, unit) Hashtbl.t = Hashtbl.create 8
+
+let mark_address_taken name = Hashtbl.replace address_taken name ()
+let is_address_taken name = Hashtbl.mem address_taken name
+
+(* Clear the tables; used between compilations (tests, multi-file driver). *)
+let reset () =
+  Hashtbl.reset symbol_table;
+  Hashtbl.reset address_taken
 
 let modify k f =
   let v = Hashtbl.find symbol_table k in

@@ -37,15 +37,31 @@ let fold_constants body =
   List.concat_map
     (fun instr ->
       match instr with
-      | Unary { op; src = Constant c; dst } ->
-          [ Copy { src = Constant (Const_eval.eval_unop (to_ast_unop op) c); dst } ]
-      | Binary { op; src1 = Constant a; src2 = Constant b; dst } -> (
-          match Const_eval.eval_binop (to_ast_binop op) a b with
-          | Some v -> [ Copy { src = Constant v; dst } ]
+      | Unary { op; src = Constant (c, t); dst } ->
+          let t' = if op = Not then Types.Int else t in
+          [
+            Copy
+              { src = Constant (Const_eval.eval_unop (to_ast_unop op) c t, t'); dst };
+          ]
+      | Binary { op; src1 = Constant (a, t1); src2 = Constant (b, t2); dst } -> (
+          let aop = to_ast_binop op in
+          let t =
+            if Const_eval.is_shift aop then t1 else Types.common_type t1 t2
+          in
+          let a = Types.normalize t a in
+          let b = if Const_eval.is_shift aop then b else Types.normalize t b in
+          match Const_eval.eval_binop aop a b t with
+          | Some v ->
+              [ Copy { src = Constant (v, Const_eval.result_type aop t); dst } ]
           | None -> [ instr ])
-      | JumpIfZero (Constant 0, l) -> [ Jump l ]
+      | SignExtend { src = Constant (v, _); dst }
+      | ZeroExtend { src = Constant (v, _); dst }
+      | Truncate { src = Constant (v, _); dst } ->
+          let t = type_of_val dst in
+          [ Copy { src = Constant (Types.normalize t v, t); dst } ]
+      | JumpIfZero (Constant (0L, _), l) -> [ Jump l ]
       | JumpIfZero (Constant _, _) -> []
-      | JumpIfNotZero (Constant 0, _) -> []
+      | JumpIfNotZero (Constant (0L, _), _) -> []
       | JumpIfNotZero (Constant _, l) -> [ Jump l ]
       | _ -> [ instr ])
     body
@@ -71,7 +87,10 @@ let propagate_copies body =
         let src' = lookup src in
         note_def dst;
         (match dst with
-        | Var d when src' <> Var d -> map := StringMap.add d src' !map
+        | Var d when src' <> Var d && type_of_val src' = type_of_val dst ->
+            (* never propagate across a type-changing copy: operand types
+               drive instruction selection downstream *)
+            map := StringMap.add d src' !map
         | _ -> ());
         Copy { src = src'; dst }
     | Unary { op; src; dst } ->
@@ -83,11 +102,45 @@ let propagate_copies body =
         let s2 = lookup src2 in
         note_def dst;
         Binary { op; src1 = s1; src2 = s2; dst }
+    | SignExtend { src; dst } ->
+        let src' = lookup src in
+        note_def dst;
+        SignExtend { src = src'; dst }
+    | ZeroExtend { src; dst } ->
+        let src' = lookup src in
+        note_def dst;
+        ZeroExtend { src = src'; dst }
+    | Truncate { src; dst } ->
+        let src' = lookup src in
+        note_def dst;
+        Truncate { src = src'; dst }
     | FunCall { f; args; dst } ->
+        let f' = lookup f in
         let args' = List.map lookup args in
         note_def dst;
-        FunCall { f; args = args'; dst }
-    | Return v -> Return (lookup v)
+        (* the callee may modify statics or anything reachable through a
+           pointer *)
+        clear ();
+        FunCall { f = f'; args = args'; dst }
+    | AddrOf { src; dst } ->
+        note_def dst;
+        AddrOf { src; dst }
+    | Load { src; dst } ->
+        let src' = lookup src in
+        note_def dst;
+        Load { src = src'; dst }
+    | Store { src; dst } ->
+        let src' = lookup src in
+        let dst' = lookup dst in
+        (* a store through a pointer may alias any address-taken variable *)
+        clear ();
+        Store { src = src'; dst = dst' }
+    | AddPtr { ptr; index; scale; dst } ->
+        let ptr' = lookup ptr in
+        let index' = lookup index in
+        note_def dst;
+        AddPtr { ptr = ptr'; index = index'; scale; dst }
+    | Return v -> Return (Option.map lookup v)
     | JumpIfZero (v, l) ->
         let v' = lookup v in
         clear ();
@@ -169,12 +222,20 @@ let eliminate_dead_stores body =
     let val_vars = function Var x -> [ x ] | Constant _ -> [] in
     let uses_defs instr =
       match instr with
-      | Return v -> (val_vars v, [])
+      | Return v -> (Option.fold ~none:[] ~some:val_vars v, [])
       | Unary { src; dst; _ } -> (val_vars src, val_vars dst)
       | Binary { src1; src2; dst; _ } ->
           (val_vars src1 @ val_vars src2, val_vars dst)
       | Copy { src; dst } -> (val_vars src, val_vars dst)
-      | FunCall { args; dst; _ } -> (List.concat_map val_vars args, val_vars dst)
+      | SignExtend { src; dst } | ZeroExtend { src; dst } | Truncate { src; dst } ->
+          (val_vars src, val_vars dst)
+      | AddrOf { src; dst } -> ([ src ], val_vars dst)
+      | Load { src; dst } -> (val_vars src, val_vars dst)
+      | Store { src; dst } -> (val_vars src @ val_vars dst, [])
+      | AddPtr { ptr; index; dst; _ } ->
+          (val_vars ptr @ val_vars index, val_vars dst)
+      | FunCall { f; args; dst } ->
+          (val_vars f @ List.concat_map val_vars args, val_vars dst)
       | JumpIfZero (v, _) | JumpIfNotZero (v, _) -> (val_vars v, [])
       | Jump _ | Label _ -> ([], [])
     in
@@ -216,14 +277,28 @@ let eliminate_dead_stores body =
         live_in.(i) <- ins
       done
     done;
+    (* variables whose address is taken may be read or written through a
+       pointer; never drop their stores *)
+    let address_taken =
+      Array.fold_left
+        (fun acc instr ->
+          match instr with
+          | AddrOf { src; _ } -> StringSet.add src acc
+          | _ -> acc)
+        StringSet.empty arr
+    in
     let keep i =
       match arr.(i) with
-      | Copy { dst; _ } | Unary { dst; _ } | Binary { dst; _ } -> (
+      | Copy { dst; _ } | Unary { dst; _ } | Binary { dst; _ }
+      | SignExtend { dst; _ } | ZeroExtend { dst; _ } | Truncate { dst; _ }
+      | AddPtr { dst; _ } -> (
           match dst with
           | Var d ->
               (* never drop stores to static variables: observable outside
                  the function *)
-              StringSet.mem d live_out.(i) || Symbols.is_static d
+              StringSet.mem d live_out.(i)
+              || Symbols.is_static d
+              || StringSet.mem d address_taken
           | Constant _ -> true)
       | _ -> true
     in

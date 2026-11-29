@@ -20,8 +20,11 @@ let k = List.length allocatable_regs
 
 let node_of_operand = function
   | Reg r -> Some (Node.Hard r)
-  | Pseudo s -> if Symbols.is_static s then None else Some (Node.Pseudo s)
-  | Imm _ | Stack _ | Data _ -> None
+  | Pseudo s ->
+      if Symbols.is_static s || Symbols.is_address_taken s
+         || Types.is_aggregate (Symbols.get s).t then None
+      else Some (Node.Pseudo s)
+  | Imm _ | Stack _ | Data _ | Mem _ -> None
 
 let nodes_of_operands ops = List.filter_map node_of_operand ops
 
@@ -39,17 +42,27 @@ let add_edge g u v =
 let uses_defs instr =
   let hard r = Node.Hard r in
   match instr with
-  | Mov (src, dst) -> (nodes_of_operands [ src ], nodes_of_operands [ dst ])
-  | Unary (_, dst) -> (nodes_of_operands [ dst ], nodes_of_operands [ dst ])
+  | Mov (_, src, dst) ->
+      let mem_use = match src with Mem r -> [ hard r ] | _ -> [] in
+      (mem_use @ nodes_of_operands [ src ], nodes_of_operands [ dst ])
+  | Unary (_, _, dst) -> (nodes_of_operands [ dst ], nodes_of_operands [ dst ])
   | Binary { src; dst; _ } ->
       (nodes_of_operands [ src; dst ], nodes_of_operands [ dst ])
-  | Cmp (a, b) -> (nodes_of_operands [ a; b ], [])
-  | Idiv op -> (hard AX :: nodes_of_operands [ op ], [ hard AX; hard DX ])
-  | Cdq -> ([ hard AX ], [ hard DX ])
+  | Cmp (_, a, b) -> (nodes_of_operands [ a; b ], [])
+  | Idiv (_, op) | Div (_, op) ->
+      (hard AX :: nodes_of_operands [ op ], [ hard AX; hard DX ])
+  | Cdq _ -> ([ hard AX ], [ hard DX ])
+  | SignExtend { src; dst; _ } | ZeroExtend { src; dst; _ } ->
+      (nodes_of_operands [ src ], nodes_of_operands [ dst ])
+  | Movsx (_, _, a, b) | Movzx (_, _, a, b) ->
+      (nodes_of_operands [ a ], nodes_of_operands [ b ])
+  | Lea (src, dst) -> (nodes_of_operands [ src ], nodes_of_operands [ dst ])
   | SetCC (_, op) -> ([], nodes_of_operands [ op ])
   | Push op -> (nodes_of_operands [ op ], [])
   | Ret -> ([ hard AX ], [])
   | Call _ -> ([], List.map hard caller_saved_regs)
+  | CallIndirect op ->
+      (nodes_of_operands [ op ], List.map hard caller_saved_regs)
   | Jmp _ | JmpCC _ | Label _ | AllocateStack _ | DeallocateStack _ -> ([], [])
 
 (* Backward liveness dataflow over the instruction array. *)
@@ -120,7 +133,7 @@ let build_graph arr live_out =
       let out = live_out.(i) in
       (* a Mov's destination need not interfere with its source *)
       let mov_src =
-        match instr with Mov (src, _) -> node_of_operand src | _ -> None
+        match instr with Mov (_, src, _) -> node_of_operand src | _ -> None
       in
       List.iter
         (fun d ->
@@ -197,19 +210,27 @@ let rewrite_operand colors = function
 let rewrite_instruction colors instr =
   let f = rewrite_operand colors in
   match instr with
-  | Mov (a, b) -> Mov (f a, f b)
-  | Unary (op, a) -> Unary (op, f a)
-  | Binary { op; src; dst } -> Binary { op; src = f src; dst = f dst }
-  | Cmp (a, b) -> Cmp (f a, f b)
+  | Mov (s, a, b) -> Mov (s, f a, f b)
+  | Unary (op, s, a) -> Unary (op, s, f a)
+  | Binary { op; size; src; dst } ->
+      Binary { op; size; src = f src; dst = f dst }
+  | Cmp (s, a, b) -> Cmp (s, f a, f b)
   | SetCC (cc, a) -> SetCC (cc, f a)
-  | Idiv a -> Idiv (f a)
+  | Idiv (s, a) -> Idiv (s, f a)
+  | Div (s, a) -> Div (s, f a)
+  | SignExtend r -> SignExtend { r with src = f r.src; dst = f r.dst }
+  | ZeroExtend r -> ZeroExtend { r with src = f r.src; dst = f r.dst }
+  | Movsx (ss, ds, a, b) -> Movsx (ss, ds, f a, f b)
+  | Movzx (ss, ds, a, b) -> Movzx (ss, ds, f a, f b)
+  | Lea (a, b) -> Lea (f a, f b)
   | Push a -> Push (f a)
-  | (Jmp _ | JmpCC _ | Label _ | Cdq | AllocateStack _ | DeallocateStack _
+  | CallIndirect a -> CallIndirect (f a)
+  | (Jmp _ | JmpCC _ | Label _ | Cdq _ | AllocateStack _ | DeallocateStack _
     | Call _ | Ret) as i ->
       i
 
 let node_name = function
-  | Node.Hard r -> Emit.show_reg r
+  | Node.Hard r -> Emit.show_reg Assembly.Longword r
   | Node.Pseudo s -> s
 
 let dump_dot filename g =

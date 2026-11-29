@@ -19,10 +19,16 @@ let replace_operand state = function
         match StringMap.find_opt s state.offset_map with
         (* We've already assigned this operand a stack slot *)
         | Some offset -> (state, Stack offset)
-        (* We haven't already assigned it a stack slot;
-         * assign it and update state *)
+        (* We haven't already assigned this operand a stack slot;
+         * assign it and update state. Slots are sized and aligned to the
+         * variable's type. *)
         | None ->
-            let new_offset = state.current_offset - 4 in
+            let t = (Symbols.get s).t in
+            let size = Types.size t in
+            let align = Types.alignment t in
+            let new_offset =
+              Rounding.round_away_from_zero align (state.current_offset - size)
+            in
             let new_state =
               {
                 current_offset = new_offset;
@@ -34,37 +40,59 @@ let replace_operand state = function
   | other -> (state, other)
 
 let replace_pseudo_in_instruction state = function
-  | Mov (src, dst) ->
+  | Mov (size, src, dst) ->
       let state1, new_src = replace_operand state src in
       let state2, new_dst = replace_operand state1 dst in
-      let new_mov = Mov (new_src, new_dst) in
-      (state2, new_mov)
-  | Unary (op, dst) ->
+      (state2, Mov (size, new_src, new_dst))
+  | Unary (op, size, dst) ->
       let state1, new_dst = replace_operand state dst in
-      let new_unary = Unary (op, new_dst) in
-      (state1, new_unary)
-  | Binary { op; src; dst } ->
+      (state1, Unary (op, size, new_dst))
+  | Binary { op; size; src; dst } ->
       let state1, new_src = replace_operand state src in
       let state2, new_dst = replace_operand state1 dst in
-      let new_binary = Binary { op; src = new_src; dst = new_dst } in
-      (state2, new_binary)
-  | Cmp (op1, op2) ->
+      (state2, Binary { op; size; src = new_src; dst = new_dst })
+  | Cmp (size, op1, op2) ->
       let state1, new_op1 = replace_operand state op1 in
       let state2, new_op2 = replace_operand state1 op2 in
-      let new_cmp = Cmp (new_op1, new_op2) in
-      (state2, new_cmp)
-  | Idiv operand ->
+      (state2, Cmp (size, new_op1, new_op2))
+  | Idiv (size, operand) ->
       let state1, new_oper = replace_operand state operand in
-      (state1, Idiv new_oper)
+      (state1, Idiv (size, new_oper))
+  | Div (size, operand) ->
+      let state1, new_oper = replace_operand state operand in
+      (state1, Div (size, new_oper))
+  | SignExtend r ->
+      let state1, new_src = replace_operand state r.src in
+      let state2, new_dst = replace_operand state1 r.dst in
+      (state2, SignExtend { r with src = new_src; dst = new_dst })
+  | ZeroExtend r ->
+      let state1, new_src = replace_operand state r.src in
+      let state2, new_dst = replace_operand state1 r.dst in
+      (state2, ZeroExtend { r with src = new_src; dst = new_dst })
+  | Movsx (ss, ds, src, dst) ->
+      let state1, new_src = replace_operand state src in
+      let state2, new_dst = replace_operand state1 dst in
+      (state2, Movsx (ss, ds, new_src, new_dst))
+  | Movzx (ss, ds, src, dst) ->
+      let state1, new_src = replace_operand state src in
+      let state2, new_dst = replace_operand state1 dst in
+      (state2, Movzx (ss, ds, new_src, new_dst))
+  | Lea (src, dst) ->
+      let state1, new_src = replace_operand state src in
+      let state2, new_dst = replace_operand state1 dst in
+      (state2, Lea (new_src, new_dst))
   | SetCC (code, op) ->
       let state1, new_op = replace_operand state op in
       (state1, SetCC (code, new_op))
-  | ( Ret | Cdq | Label _ | JmpCC _ | Jmp _ | DeallocateStack _
+  | ( Ret | Cdq _ | Label _ | JmpCC _ | Jmp _ | DeallocateStack _
     | AllocateStack _ | Call _ ) as other ->
       (state, other)
   | Push op ->
       let state1, new_op = replace_operand state op in
       (state1, Push new_op)
+  | CallIndirect op ->
+      let state1, new_op = replace_operand state op in
+      (state1, CallIndirect new_op)
 
 let replace_pseudos_in_tl = function
   | Function { name; global; instructions } ->

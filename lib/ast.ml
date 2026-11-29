@@ -1,4 +1,4 @@
-type unary_operator = Complement | Negate | Not [@@deriving show]
+type unary_operator = Complement | Negate | Not | Plus [@@deriving show]
 
 type binary_operator =
   | Add
@@ -37,14 +37,22 @@ type compound_operator =
 (* the exp type here are defined recursively, means that we should recursively
    parse the inner exp *)
 type exp =
-  | Constant of int
+  | Constant of Int64.t * Types.t
+  (* inserted by the type checker: convert inner expression to target type *)
+  | Cast of Types.t * exp
   | Var of string
+  | AddrOf of exp (* &lvalue *)
+  | Deref of exp (* *pointer *)
+  | StringLiteral of string (* decoded bytes; lowered to a static char array *)
+  | Dot of exp * string (* struct member access: s.x; arrow desugars to deref *)
+  | SizeOfType of Types.t (* sizeof(type) *)
+  | SizeOfExp of exp (* sizeof expr; unevaluated *)
   | Unary of unary_operator * exp
   | Binary of binary_operator * exp * exp
   | Assignment of exp * exp
   | CompoundAssign of compound_operator * exp * exp
   | Conditional of { condition : exp; then_result : exp; else_result : exp }
-  | FunCall of { f : string; args : exp list }
+  | FunCall of { f : exp; args : exp list }
   (* prefix: ++a / --a — increment/decrement then evaluate to new value *)
   | PreIncr of exp
   | PreDecr of exp
@@ -53,11 +61,19 @@ type exp =
   | PostDecr of exp
 [@@deriving show]
 
-type storage_class = Static | Extern [@@deriving show]
+type storage_class = Static | Extern | Typedef [@@deriving show]
+
+(* Initializers: a single expression, or a brace-enclosed list for aggregates
+   (arrays and structs). Nested lists initialize nested aggregates. *)
+type init =
+  | SingleInit of exp
+  | CompoundInit of init list
+[@@deriving show]
 
 type variable_declaration = {
   name : string;
-  init : exp option;
+  t : Types.t;
+  init : init option;
   storage_class : storage_class option;
 }
 [@@deriving show]
@@ -66,7 +82,7 @@ type for_init = InitDecl of variable_declaration | InitExp of exp option
 [@@deriving show]
 
 type statement =
-  | Return of exp
+  | Return of exp option (* None: return; in a void function *)
   | Expression of exp
   | If of {
       condition : exp;
@@ -96,7 +112,7 @@ type statement =
       (* filled by Label_loops: (case value, target label) pairs and the
          optional default target; Case/Default nodes in the body are
          rewritten to Label nodes *)
-      cases : (int * string) list;
+      cases : (Int64.t * string) list;
       default : string option;
     }
   | Null (* a single semicolon, means do nothing *)
@@ -107,7 +123,8 @@ and block = Block of block_item list [@@deriving show]
 
 and function_declaration = {
   name : string;
-  params : string list;
+  ret_type : Types.t;
+  params : (string * Types.t) list;
   body : block option;
   storage_class : storage_class option;
 }
@@ -116,6 +133,11 @@ and function_declaration = {
 and declaration =
   | FunDecl of function_declaration
   | VarDecl of variable_declaration
+  | StructDecl of string * (string * Types.t) list
+  (* typedef name -> aliased type; uses are expanded by the parser *)
+  | TypedefDecl of string * Types.t
+  (* an enum definition with no declarator; constants registered by parser *)
+  | EnumDecl of string option
 [@@deriving show]
 
 type t = Program of declaration list [@@deriving show]

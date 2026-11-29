@@ -7,10 +7,18 @@ let rec print_indent indent =
     print_indent (indent - 1))
 
 let string_of_storage_class sc =
-  match sc with Some Static -> "static" | Some Extern -> "extern" | None -> ""
+  match sc with
+  | Some Static -> "static"
+  | Some Extern -> "extern"
+  | Some Typedef -> "typedef"
+  | None -> ""
 
 let print_unary_operator op =
-  match op with Complement -> "~" | Negate -> "-" | Not -> "!"
+  match op with
+  | Complement -> "~"
+  | Negate -> "-"
+  | Not -> "!"
+  | Plus -> "+"
 
 let print_binary_operator op =
   match op with
@@ -51,8 +59,35 @@ let print_compound_operator op =
 let rec print_exp ?(indent = 0) exp =
   print_indent indent;
   match exp with
-  | Constant n -> printf "Constant(%d)\n" n
+  | Constant (n, t) -> printf "Constant(%Ld:%s)\n" n (Types.to_string t)
+  | Cast (t, e) ->
+      printf "Cast(%s,\n" (Types.to_string t);
+      print_exp ~indent:(indent + 1) e;
+      print_indent indent;
+      printf ")\n"
   | Var name -> printf "Var(\"%s\")\n" name
+  | AddrOf e ->
+      printf "AddrOf(\n";
+      print_exp ~indent:(indent + 1) e;
+      print_indent indent;
+      printf ")\n"
+  | Deref e ->
+      printf "Deref(\n";
+      print_exp ~indent:(indent + 1) e;
+      print_indent indent;
+      printf ")\n"
+  | StringLiteral s -> printf "StringLiteral(%S)\n" s
+  | Dot (e, member) ->
+      printf "Dot(%s,\n" member;
+      print_exp ~indent:(indent + 1) e;
+      print_indent indent;
+      printf ")\n"
+  | SizeOfType t -> printf "SizeOfType(%s)\n" (Types.to_string t)
+  | SizeOfExp e ->
+      printf "SizeOfExp(\n";
+      print_exp ~indent:(indent + 1) e;
+      print_indent indent;
+      printf ")\n"
   | Unary (op, operand) ->
       let op_str = print_unary_operator op in
       printf "Unary(%s,\n" op_str;
@@ -95,7 +130,8 @@ let rec print_exp ?(indent = 0) exp =
   | FunCall { f; args } ->
       printf "FunctionCall {\n";
       print_indent (indent + 1);
-      printf "f = \"%s\";\n" f;
+      printf "f =\n";
+      print_exp ~indent:(indent + 2) f;
       print_indent (indent + 1);
       printf "args = [\n";
       List.iter (fun arg -> print_exp ~indent:(indent + 2) arg) args;
@@ -131,7 +167,11 @@ and print_statement ?(indent = 0) stmt =
   match stmt with
   | Return exp ->
       printf "Return(\n";
-      print_exp ~indent:(indent + 1) exp;
+      (match exp with
+      | Some e -> print_exp ~indent:(indent + 1) e
+      | None ->
+          print_indent (indent + 1);
+          printf "None\n");
       print_indent indent;
       printf ")\n"
   | Expression exp ->
@@ -194,7 +234,7 @@ and print_statement ?(indent = 0) stmt =
       print_indent (indent + 1);
       printf "init = ";
       (match init with
-      | InitDecl { name; init; storage_class } ->
+      | InitDecl { name; init; storage_class; _ } ->
           printf "\n";
           print_indent (indent + 2);
           printf "InitDecl { name = \"%s\"; storage_class = %s; init = " name
@@ -202,7 +242,7 @@ and print_statement ?(indent = 0) stmt =
           (match init with
           | Some e ->
               printf "\n";
-              print_exp ~indent:(indent + 3) e;
+              print_init ~indent:(indent + 3) e;
               print_indent (indent + 2);
               printf "}"
           | None -> printf "None }");
@@ -256,7 +296,7 @@ and print_statement ?(indent = 0) stmt =
       print_indent (indent + 1);
       printf "cases = [%s];\n"
         (String.concat "; "
-           (List.map (fun (v, l) -> sprintf "(%d, \"%s\")" v l) cases));
+           (List.map (fun (v, l) -> sprintf "(%Ld, \"%s\")" v l) cases));
       print_indent (indent + 1);
       printf "default = %s;\n"
         (match default with Some l -> sprintf "\"%s\"" l | None -> "None");
@@ -272,13 +312,29 @@ and print_statement ?(indent = 0) stmt =
 
 (* ========== Declaration & Block Printing ========== *)
 
+and print_init ?(indent = 0) init =
+  print_indent indent;
+  match init with
+  | SingleInit e ->
+      printf "SingleInit(\n";
+      print_exp ~indent:(indent + 1) e;
+      print_indent indent;
+      printf ")\n"
+  | CompoundInit inits ->
+      printf "CompoundInit([\n";
+      List.iter (fun i -> print_init ~indent:(indent + 1) i) inits;
+      print_indent indent;
+      printf "])\n"
+
 and print_declaration ?(indent = 0) decl =
   print_indent indent;
   match decl with
-  | VarDecl { name; init; storage_class } ->
+  | VarDecl { name; t; init; storage_class } ->
       printf "VarDecl {\n";
       print_indent (indent + 1);
       printf "name = \"%s\";\n" name;
+      print_indent (indent + 1);
+      printf "type = %s;\n" (Types.to_string t);
       print_indent (indent + 1);
       printf "storage_class = %s;\n" (string_of_storage_class storage_class);
       print_indent (indent + 1);
@@ -286,19 +342,24 @@ and print_declaration ?(indent = 0) decl =
       (match init with
       | Some e ->
           printf "\n";
-          print_exp ~indent:(indent + 2) e
+          print_init ~indent:(indent + 2) e
       | None -> printf "None\n");
       print_indent indent;
       printf "}\n"
-  | FunDecl { name; params; body; storage_class } ->
+  | FunDecl { name; ret_type; params; body; storage_class } ->
       printf "FunDecl {\n";
       print_indent (indent + 1);
       printf "name = \"%s\";\n" name;
       print_indent (indent + 1);
+      printf "return_type = %s;\n" (Types.to_string ret_type);
+      print_indent (indent + 1);
       printf "storage_class = %s;\n" (string_of_storage_class storage_class);
       print_indent (indent + 1);
       printf "params = [%s];\n"
-        (String.concat "; " (List.map (sprintf "\"%s\"") params));
+        (String.concat "; "
+           (List.map
+              (fun (p, t) -> sprintf "\"%s\": %s" p (Types.to_string t))
+              params));
       print_indent (indent + 1);
       printf "body = ";
       (match body with
@@ -308,6 +369,17 @@ and print_declaration ?(indent = 0) decl =
       | None -> printf "None\n");
       print_indent indent;
       printf "}\n"
+  | StructDecl (tag, members) ->
+      printf "StructDecl %s { %s }\n" tag
+        (String.concat "; "
+           (List.map
+              (fun (n, t) -> sprintf "%s: %s" n (Types.to_string t))
+              members))
+  | TypedefDecl (name, t) ->
+      printf "TypedefDecl %s = %s\n" name (Types.to_string t)
+  | EnumDecl tag ->
+      printf "EnumDecl %s\n"
+        (match tag with Some t -> t | None -> "<anonymous>")
 
 and print_block_item ?(indent = 0) item =
   print_indent indent;
@@ -343,8 +415,15 @@ let print_program prog =
 
 let rec print_exp_inline exp =
   match exp with
-  | Constant n -> sprintf "%d" n
+  | Constant (n, _) -> sprintf "%Ld" n
+  | Cast (t, e) -> sprintf "(%s)%s" (Types.to_string t) (print_exp_inline e)
   | Var name -> name
+  | AddrOf e -> sprintf "(&%s)" (print_exp_inline e)
+  | Deref e -> sprintf "(*%s)" (print_exp_inline e)
+  | StringLiteral s -> sprintf "%S" s
+  | Dot (e, member) -> sprintf "(%s.%s)" (print_exp_inline e) member
+  | SizeOfType t -> sprintf "sizeof(%s)" (Types.to_string t)
+  | SizeOfExp e -> sprintf "sizeof(%s)" (print_exp_inline e)
   | Unary (op, e) ->
       sprintf "(%s%s)" (print_unary_operator op) (print_exp_inline e)
   | Binary (op, l, r) ->
@@ -363,15 +442,24 @@ let rec print_exp_inline exp =
         (print_exp_inline else_result)
   | FunCall { f; args } ->
       let args_str = String.concat ", " (List.map print_exp_inline args) in
-      sprintf "%s(%s)" f args_str
+      sprintf "%s(%s)" (print_exp_inline f) args_str
   | PreIncr e -> sprintf "(++%s)" (print_exp_inline e)
   | PreDecr e -> sprintf "(--%s)" (print_exp_inline e)
   | PostIncr e -> sprintf "(%s++)" (print_exp_inline e)
   | PostDecr e -> sprintf "(%s--)" (print_exp_inline e)
 
+let rec init_inline init =
+  match init with
+  | SingleInit e -> print_exp_inline e
+  | CompoundInit inits ->
+      sprintf "{%s}" (String.concat ", " (List.map init_inline inits))
+
 let rec print_statement_inline stmt =
   match stmt with
-  | Return e -> sprintf "return %s;" (print_exp_inline e)
+  | Return e -> (
+      match e with
+      | Some e -> sprintf "return %s;" (print_exp_inline e)
+      | None -> "return;")
   | Expression e -> sprintf "%s;" (print_exp_inline e)
   | If { condition; then_clause; else_clause } ->
       let then_str = print_statement_inline then_clause in
@@ -388,14 +476,17 @@ let rec print_statement_inline stmt =
             | S s -> print_statement_inline s
             | D decl -> (
                 match decl with
-                | VarDecl { name; init; storage_class } -> (
+                | VarDecl { name; init; storage_class; _ } -> (
                     let sc_str = string_of_storage_class storage_class in
                     let sc_prefix = if sc_str = "" then "" else sc_str ^ " " in
                     match init with
                     | Some e ->
-                        sprintf "%s%s = %s;" sc_prefix name (print_exp_inline e)
+                        sprintf "%s%s = %s;" sc_prefix name (init_inline e)
                     | None -> sprintf "%s%s;" sc_prefix name)
-                | FunDecl _ -> "/* function declaration */"))
+                | FunDecl _ -> "/* function declaration */"
+                | StructDecl _ -> "/* struct declaration */"
+                | TypedefDecl _ -> "/* typedef */"
+                | EnumDecl _ -> "/* enum declaration */"))
           items
       in
       sprintf "{ %s }" (String.concat " " items_str)
@@ -414,11 +505,11 @@ let rec print_statement_inline stmt =
   | For { init; condition; post; body; id } ->
       let init_str =
         match init with
-        | InitDecl { name; init; storage_class } -> (
+        | InitDecl { name; init; storage_class; _ } -> (
             let sc_str = string_of_storage_class storage_class in
             let sc_prefix = if sc_str = "" then "" else sc_str ^ " " in
             match init with
-            | Some e -> sprintf "%s%s = %s" sc_prefix name (print_exp_inline e)
+            | Some e -> sprintf "%s%s = %s" sc_prefix name (init_inline e)
             | None -> sprintf "%s%s" sc_prefix name)
         | InitExp (Some e) -> print_exp_inline e
         | InitExp None -> ""

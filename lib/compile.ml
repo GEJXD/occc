@@ -11,8 +11,7 @@ let run_parse tokens =
 let run_validate ast =
   let resolved = Resolve.resolve ast in
   let with_loops = Label_loops.label_loops resolved in
-  let () = Typecheck.typecheck with_loops in
-  with_loops
+  Typecheck.typecheck with_loops
 
 let run_tacky src_file ast =
   let tacky = Tacky_gen.tacky_gen ast in
@@ -76,6 +75,10 @@ let rec run_until target src_file state =
   else run_until target src_file (advance src_file state)
 
 let compile stage src_file =
+  (* each source file is its own translation unit *)
+  Symbols.reset ();
+  Unique_ids.reset ();
+  Types.reset_structs ();
   let state =
     run_until stage src_file
       (After_lex (run_lex src_file (read_source src_file)))

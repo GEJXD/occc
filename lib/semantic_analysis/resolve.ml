@@ -13,10 +13,25 @@ type var_entry = {
 let copy_identifier_map id_map =
   StringMap.map (fun entry -> { entry with from_current_block = false }) id_map
 
-let check_lvalue = function Var _ -> true | _ -> false
+let rec check_lvalue = function
+  | Var _ | Deref _ -> true
+  | Dot (e, _) -> check_lvalue e
+  | _ -> false
 
 let rec resolve_exp id_map = function
   | Constant _ as c -> c
+  | Cast (t, e) -> Cast (t, resolve_exp id_map e)
+  | AddrOf e ->
+      let e' = resolve_exp id_map e in
+      if check_lvalue e' then AddrOf e'
+      else
+        failwith
+          (Format.asprintf "Expected lvalue for address-of, found %a" pp_exp e')
+  | Deref e -> Deref (resolve_exp id_map e)
+  | StringLiteral _ as s -> s
+  | Dot (e, member) -> Dot (resolve_exp id_map e, member)
+  | SizeOfType _ as s -> s
+  | SizeOfExp e -> SizeOfExp (resolve_exp id_map e)
   | Assignment (left, right) ->
       if check_lvalue left then
         Assignment (resolve_exp id_map left, resolve_exp id_map right)
@@ -78,16 +93,11 @@ let rec resolve_exp id_map = function
              "Expected expression on left-hand side of assignment statement, \
               found %a"
              pp_exp left)
-  (* a function in an expression must be declaraed before use, but need not
-     defined.*)
-  | FunCall { f; args } -> begin
-      try
-        (* in correct case, the fn_name are same as f. but it can help
-           type-checker to check whether it is a function or a variable *)
-        let fn_name = (StringMap.find f id_map).unique_name in
-        FunCall { f = fn_name; args = List.map (resolve_exp id_map) args }
-      with Not_found -> failwith "Undeclared function"
-    end
+  (* The callee is an expression: a function name (direct call) or a
+     function-pointer value (indirect call). *)
+  | FunCall { f; args } ->
+      FunCall
+        { f = resolve_exp id_map f; args = List.map (resolve_exp id_map) args }
 
 let resolve_optional_exp id_map = Option.map (resolve_exp id_map)
 
@@ -113,12 +123,16 @@ let resolve_local_var_helper id_map name storage_class =
   let new_map = StringMap.add name entry id_map in
   (new_map, entry.unique_name)
 
-let resolve_local_var_declaration id_map { name; init; storage_class } =
+let rec resolve_init id_map = function
+  | SingleInit e -> SingleInit (resolve_exp id_map e)
+  | CompoundInit inits -> CompoundInit (List.map (resolve_init id_map) inits)
+
+let resolve_local_var_declaration id_map (vd : variable_declaration) =
   let new_map, unique_name =
-    resolve_local_var_helper id_map name storage_class
+    resolve_local_var_helper id_map vd.name vd.storage_class
   in
-  let resolved_init = Option.map (resolve_exp new_map) init in
-  (new_map, { name = unique_name; init = resolved_init; storage_class })
+  let resolved_init = Option.map (resolve_init new_map) vd.init in
+  (new_map, { vd with name = unique_name; init = resolved_init })
 
 let resolve_for_init id_map = function
   | InitExp e -> (id_map, InitExp (resolve_optional_exp id_map e))
@@ -160,7 +174,7 @@ let make_label_map body =
   map
 
 let rec resolve_statement ~label_map id_map = function
-  | Return exp -> Return (resolve_exp id_map exp)
+  | Return exp -> Return (Option.map (resolve_exp id_map) exp)
   | Expression exp -> Expression (resolve_exp id_map exp)
   | If { condition; then_clause; else_clause } ->
       If
@@ -245,12 +259,18 @@ and resolve_local_declaration id_map = function
   | FunDecl fd ->
       let new_map, resolved_fd = resolve_function_declaration id_map fd in
       (new_map, FunDecl resolved_fd)
+  | StructDecl _ as d -> (id_map, d)
+  | TypedefDecl _ as d -> (id_map, d)
+  | EnumDecl _ as d -> (id_map, d)
 
 and resolve_params id_map =
-  let resolve_parms_helper new_map param_name =
-    resolve_local_var_helper new_map param_name None
+  let resolve_param_helper new_map (param_name, t) =
+    let new_map, unique_name =
+      resolve_local_var_helper new_map param_name None
+    in
+    (new_map, (unique_name, t))
   in
-  List.fold_left_map resolve_parms_helper id_map
+  List.fold_left_map resolve_param_helper id_map
 
 and resolve_function_declaration id_map fn =
   match StringMap.find_opt fn.name id_map with
@@ -292,6 +312,9 @@ let resolve_global_declaration id_map = function
         resolve_file_scope_variable_declaration id_map vd
       in
       (id_map1, VarDecl resolved_vd)
+  | StructDecl _ as d -> (id_map, d)
+  | TypedefDecl _ as d -> (id_map, d)
+  | EnumDecl _ as d -> (id_map, d)
 
 let resolve (Program decls) =
   let _, resolved_decls =
