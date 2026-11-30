@@ -1673,6 +1673,137 @@ let test_unreachable _ =
     [ Copy { src = Constant (3L, Types.Int); dst = Var "live" }; Return (Some (Var "live")) ]
     (Tacky_opt.eliminate_unreachable ctx body)
 
+(* ---------- optimizer unit tests ---------- *)
+
+let test_algebra _ =
+  let open Tacky in
+  let ctx : Context.t = Context.create () in
+  Symbols.add_automatic_var ctx.symbols "x" ~t:Types.Int;
+  Symbols.add_automatic_var ctx.symbols "u" ~t:Types.UInt;
+  Symbols.add_automatic_var ctx.symbols "d" ~t:Types.Int;
+  let dst = Var "d" in
+  let simp i = Tacky_opt.simplify_algebra ctx [ i ] in
+  assert_equal [ Copy { src = Var "x"; dst } ]
+    (simp (Binary { op = Add; src1 = Var "x"; src2 = Constant (0L, Types.Int); dst }));
+  assert_equal [ Copy { src = Var "x"; dst } ]
+    (simp (Binary { op = Multiply; src1 = Var "x"; src2 = Constant (1L, Types.Int); dst }));
+  assert_equal [ Copy { src = Constant (0L, Types.Int); dst } ]
+    (simp (Binary { op = Multiply; src1 = Var "x"; src2 = Constant (0L, Types.Int); dst }));
+  assert_equal [ Copy { src = Constant (0L, Types.Int); dst } ]
+    (simp (Binary { op = BitXor; src1 = Var "x"; src2 = Var "x"; dst }));
+  assert_equal [ Copy { src = Constant (0L, Types.Int); dst } ]
+    (simp (Binary { op = Subtract; src1 = Var "x"; src2 = Var "x"; dst }));
+  assert_equal [ Copy { src = Constant (1L, Types.Int); dst } ]
+    (simp (Binary { op = Equal; src1 = Var "x"; src2 = Var "x"; dst }));
+  assert_equal
+    [ Binary { op = ShiftLeft; src1 = Var "x"; src2 = Constant (3L, Types.Int); dst } ]
+    (simp (Binary { op = Multiply; src1 = Var "x"; src2 = Constant (8L, Types.Int); dst }));
+  assert_equal
+    [ Binary { op = ShiftRight; src1 = Var "u"; src2 = Constant (2L, Types.Int); dst } ]
+    (simp (Binary { op = Divide; src1 = Var "u"; src2 = Constant (4L, Types.UInt); dst }));
+  assert_equal
+    [ Binary { op = BitAnd; src1 = Var "u"; src2 = Constant (7L, Types.UInt); dst } ]
+    (simp (Binary { op = Mod; src1 = Var "u"; src2 = Constant (8L, Types.UInt); dst }))
+
+let test_propagation _ =
+  let open Tacky in
+  let ctx : Context.t = Context.create () in
+  List.iter
+    (fun n -> Symbols.add_automatic_var ctx.symbols n ~t:Types.Int)
+    [ "a"; "b"; "t"; "c"; "d" ];
+  assert_equal
+    [ Copy { src = Var "a"; dst = Var "b" }; Return (Some (Var "a")) ]
+    (Tacky_opt.propagate_copies ctx
+       [ Copy { src = Var "a"; dst = Var "b" }; Return (Some (Var "b")) ]);
+  assert_equal
+    [ Copy { src = Constant (5L, Types.Int); dst = Var "t" };
+      Return (Some (Constant (5L, Types.Int))) ]
+    (Tacky_opt.propagate_copies ctx
+       [ Copy { src = Constant (5L, Types.Int); dst = Var "t" };
+         Return (Some (Var "t")) ]);
+  (* conflicting definitions at a merge must NOT propagate: b is a on one path
+     and d on the other, so the use of b stays unchanged. *)
+  let merge =
+    [ JumpIfZero (Var "c", "L1");
+      Copy { src = Var "a"; dst = Var "b" };
+      Jump "L2";
+      Label "L1";
+      Copy { src = Var "d"; dst = Var "b" };
+      Label "L2";
+      Return (Some (Var "b")) ]
+  in
+  assert_equal merge (Tacky_opt.propagate_copies ctx merge)
+
+let test_thread_jumps _ =
+  let open Tacky in
+  let ctx : Context.t = Context.create () in
+  let body =
+    [ Jump "L1"; Label "L1"; Jump "L2"; Label "L2";
+      Return (Some (Constant (0L, Types.Int))) ]
+  in
+  assert_equal
+    [ Jump "L2"; Label "L1"; Jump "L2"; Label "L2";
+      Return (Some (Constant (0L, Types.Int))) ]
+    (Tacky_opt.thread_jumps ctx body)
+
+let test_dead_stores _ =
+  let open Tacky in
+  let ctx : Context.t = Context.create () in
+  Symbols.add_automatic_var ctx.symbols "dead" ~t:Types.Int;
+  Symbols.add_automatic_var ctx.symbols "live" ~t:Types.Int;
+  let body =
+    [ Copy { src = Constant (1L, Types.Int); dst = Var "dead" };
+      Copy { src = Constant (2L, Types.Int); dst = Var "live" };
+      Return (Some (Var "live")) ]
+  in
+  assert_equal
+    [ Copy { src = Constant (2L, Types.Int); dst = Var "live" };
+      Return (Some (Var "live")) ]
+    (Tacky_opt.eliminate_dead_stores ctx body);
+  (* a store to an address-taken variable is observable through the pointer and
+     must be preserved even though the variable is never read directly. *)
+  let ctx2 : Context.t = Context.create () in
+  Symbols.add_automatic_var ctx2.symbols "p" ~t:Types.Int;
+  Symbols.add_automatic_var ctx2.symbols "q" ~t:(Types.Pointer Types.Int);
+  let body2 =
+    [ AddrOf { src = "p"; dst = Var "q" };
+      Copy { src = Constant (1L, Types.Int); dst = Var "p" };
+      Return (Some (Constant (0L, Types.Int))) ]
+  in
+  assert_equal body2 (Tacky_opt.eliminate_dead_stores ctx2 body2)
+
+(* ---------- semantic: switch-case normalization ---------- *)
+
+let run_semantic src =
+  let ctx : Context.t = Context.create () in
+  let ast = Parser.parser ctx (Lexer.lexer src) in
+  let resolved = Resolve.resolve ctx ast in
+  let typed = Typecheck.typecheck ctx resolved in
+  Label_loops.label_loops ctx typed
+
+let test_switch_norm _ =
+  (* case labels are converted to the switch condition's type: -1 becomes
+     4294967295 for an unsigned int condition. *)
+  let prog =
+    run_semantic
+      "int main(void){ unsigned int u = 0; switch(u){ case -1: break; case 0: \
+       break; } return 0; }"
+  in
+  let cases =
+    match prog with
+    | Ast.Program
+        [ { it = Ast.FunDecl { body = Some (Ast.Block items); _ }; _ } ] ->
+        List.find_map
+          (fun it ->
+            match it with
+            | Ast.S { it = Ast.Switch sw; _ } -> Some (List.map fst sw.cases)
+            | _ -> None)
+          items
+    | _ -> None
+  in
+  assert_equal (Some [ 0L; 4294967295L ])
+    (Option.map (List.sort Int64.compare) cases)
+
 let validate_unit src =
   let ctx : Context.t = Context.create () in
   let ast = Parser.parser ctx (Lexer.lexer src) in
@@ -1936,6 +2067,11 @@ let () =
            "const_eval" >:: test_const_eval;
            "fold" >:: test_fold;
            "unreachable" >:: test_unreachable;
+           "algebra" >:: test_algebra;
+           "propagation" >:: test_propagation;
+           "thread_jumps" >:: test_thread_jumps;
+           "dead_stores" >:: test_dead_stores;
+           "switch_norm" >:: test_switch_norm;
            "semantic_errors" >:: test_semantic_errors;
            "lexer_types" >:: test_lexer_types;
            "type_errors" >:: test_type_errors;
