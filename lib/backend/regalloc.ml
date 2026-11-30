@@ -154,10 +154,99 @@ let pseudos_of_graph g =
     (fun n _ acc -> match n with Node.Pseudo _ -> n :: acc | _ -> acc)
     g []
 
+(* ---- Aggressive coalescing ----
+   Merge copy-related pseudos (Briggs test) so the copy becomes a self-move.
+   Only same-size pseudos merge: a shared stack slot is sized by the
+   surviving name's type. *)
+
+let rec find uf n =
+  match Hashtbl.find_opt uf n with
+  | None -> n
+  | Some p when p = n -> n
+  | Some p ->
+      let r = find uf p in
+      Hashtbl.replace uf n r;
+      r
+
+let coalesce g arr =
+  let uf = Hashtbl.create 64 in
+  let adj n = try Hashtbl.find g n with Not_found -> NodeSet.empty in
+  let degree n = NodeSet.cardinal (adj n) in
+  let same_size a b =
+    Types.size (Symbols.get a).t = Types.size (Symbols.get b).t
+  in
+  let movs =
+    Array.to_list arr
+    |> List.filter_map (fun instr ->
+           match instr with
+           | Mov (_, Pseudo a, Pseudo b) when a <> b -> (
+               match (node_of_operand (Pseudo a), node_of_operand (Pseudo b)) with
+               | Some na, Some nb when same_size a b -> Some (na, nb)
+               | _ -> None)
+           | _ -> None)
+  in
+  let merge u v =
+    if NodeSet.mem v (adj u) then false (* simultaneously live: never merge *)
+    else begin
+      let nbrs =
+        NodeSet.union (adj u) (adj v) |> NodeSet.remove u |> NodeSet.remove v
+      in
+      (* hardware neighbors always constrain the merged node *)
+      let significant =
+        NodeSet.fold
+          (fun w acc ->
+            match w with
+            | Node.Hard _ -> acc + 1
+            | Node.Pseudo _ -> if degree w >= k then acc + 1 else acc)
+          nbrs 0
+      in
+      if significant < k then begin
+        Hashtbl.replace uf v u;
+        Hashtbl.replace g u nbrs;
+        Hashtbl.remove g v;
+        NodeSet.iter
+          (fun w ->
+            let ws = Hashtbl.find g w in
+            Hashtbl.replace g w (NodeSet.add u (NodeSet.remove v ws)))
+          nbrs;
+        true
+      end
+      else false
+    end
+  in
+  let changed = ref true in
+  while !changed do
+    changed := false;
+    List.iter
+      (fun (a, b) ->
+        let ra, rb = (find uf a, find uf b) in
+        if ra <> rb && merge ra rb then changed := true)
+      movs
+  done;
+  uf
+
+(* Use/def frequency per pseudo: cheap spill-cost estimate. *)
+let spill_costs arr =
+  let tbl = Hashtbl.create 64 in
+  let bump n =
+    match n with
+    | Node.Pseudo _ ->
+        Hashtbl.replace tbl n
+          (1 + try Hashtbl.find tbl n with Not_found -> 0)
+    | Node.Hard _ -> ()
+  in
+  Array.iter
+    (fun instr ->
+      let uses, defs = uses_defs instr in
+      List.iter bump uses;
+      List.iter bump defs)
+    arr;
+  fun n -> float_of_int (try Hashtbl.find tbl n with Not_found -> 0)
+
 (* Briggs optimistic coloring: simplify low-degree nodes, optimistically
    remove high-degree ones, then select colors in reverse order. Nodes that
    still cannot be colored are spilled. *)
-let color g pseudos =
+let color ~cost g pseudos =
   let removed = Hashtbl.create 16 in
   let degree n =
     NodeSet.fold
@@ -175,9 +264,11 @@ let color g pseudos =
     match List.find_opt (fun n -> degree n < k) !remaining with
     | Some n -> remove n
     | None ->
+        (* spill the cheapest node relative to its degree, not the widest *)
+        let metric n = cost n /. float_of_int (degree n + 1) in
         let n =
           List.fold_left
-            (fun a b -> if degree b > degree a then b else a)
+            (fun a b -> if metric b < metric a then b else a)
             (List.hd !remaining) !remaining
         in
         remove n
@@ -205,15 +296,18 @@ let color g pseudos =
     !stack;
   colors
 
-let rewrite_operand colors = function
-  | Pseudo s as op -> (
-      match Hashtbl.find_opt colors (Node.Pseudo s) with
-      | Some r -> Reg r
-      | None -> op)
+let rewrite_operand uf colors = function
+  | Pseudo s -> (
+      match find uf (Node.Pseudo s) with
+      | Node.Pseudo r as rep -> (
+          match Hashtbl.find_opt colors rep with
+          | Some reg -> Reg reg
+          | None -> Pseudo r)
+      | Node.Hard _ -> Pseudo s)
   | other -> other
 
-let rewrite_instruction colors instr =
-  let f = rewrite_operand colors in
+let rewrite_instruction uf colors instr =
+  let f = rewrite_operand uf colors in
   match instr with
   | Mov (s, a, b) -> Mov (s, f a, f b)
   | Unary (op, s, a) -> Unary (op, s, f a)
@@ -260,10 +354,11 @@ let dump_dot filename g =
 let allocate_function ?dot instructions =
   let arr, live_out = liveness instructions in
   let g = build_graph arr live_out in
+  let uf = coalesce g arr in
   let pseudos = pseudos_of_graph g in
-  let colors = color g pseudos in
+  let colors = color ~cost:(spill_costs arr) g pseudos in
   (match dot with Some f -> dump_dot f g | None -> ());
-  List.map (rewrite_instruction colors) instructions
+  List.map (rewrite_instruction uf colors) instructions
 
 let allocate_program ?dump_prefix (Program top_levels) =
   Program
