@@ -74,7 +74,9 @@ let rec dead_after arr n i op =
         match op with
         | Reg r when List.mem r caller_saved_regs -> true
         | _ -> dead_after arr n (i + 1) op)
-    | Jmp _ | JmpCC _ | Label _ -> false
+    | Jmp _ | JmpCC _ | Label _ -> (
+        (* R10/R11 are scratch: never live across a block boundary *)
+        match op with Reg R10 | Reg R11 -> true | _ -> false)
     | instr ->
         if reads op instr then false
         else if writes op instr then true
@@ -91,19 +93,21 @@ let rec window arr n i =
       Some ([ Cmp (s, b, a); JmpCC (cc, l) ], 5)
     else None
   in
+  let fallback () =
+    match address_forward arr n i with
+    | Some r -> r
+    | None -> (
+        match indirect_access arr n i with
+        | Some r -> r
+        | None -> jump_next arr n i)
+  in
   if i + 4 < n then
     match (arr.(i), arr.(i + 1), arr.(i + 2), arr.(i + 3), arr.(i + 4)) with
     | Cmp (s, b, a), Mov (_, Imm 0L, t), SetCC (cc1, t1), (Cmp (_, Imm 0L, t2) | Test (_, t2)), JmpCC (cc2, l)
       when t1 = t && t2 = t -> (
         match fused cc1 cc2 s b a l t with Some r -> r | None -> default ())
-    | _ -> (
-        match address_forward arr n i with
-        | Some r -> r
-        | None -> jump_next arr n i)
-  else
-    match address_forward arr n i with
-    | Some r -> r
-    | None -> jump_next arr n i
+    | _ -> fallback ()
+  else fallback ()
 
 (* Forward a lea'd stack/data address into the load/store that consumes it:
    lea addr, r ; [add $c, r] ; [mov r, %r10] ; mov (%r10), x  ->  mov addr+c, x.
@@ -174,6 +178,30 @@ and address_forward arr n i =
                 in
                 Some (Array.to_list prefix @ repl, end_idx - i)))
   | _ -> None
+
+(* A load/store through a register pointer need not round-trip the address
+   via R10: mov r, %r10 ; mov (%r10), x  ->  mov (r), x. *)
+and indirect_access arr n i =
+  if i + 1 >= n then None
+  else
+    match (arr.(i), arr.(i + 1)) with
+    | Mov (Quadword, Reg r, Reg R10), Mov (size, Mem R10, dst) when r <> R10 ->
+        let repl =
+          if is_mem dst then
+            [ Mov (size, Mem r, Reg R11); Mov (size, Reg R11, dst) ]
+          else [ Mov (size, Mem r, dst) ]
+        in
+        let drop = dst = Reg R10 || dead_after arr n (i + 2) (Reg R10) in
+        Some ((if drop then [] else [ arr.(i) ]) @ repl, 2)
+    | Mov (Quadword, Reg r, Reg R10), Mov (size, src, Mem R10) when r <> R10 ->
+        let repl =
+          if is_mem src then
+            [ Mov (size, src, Reg R11); Mov (size, Reg R11, Mem r) ]
+          else [ Mov (size, src, Mem r) ]
+        in
+        let drop = dead_after arr n (i + 2) (Reg R10) in
+        Some ((if drop then [] else [ arr.(i) ]) @ repl, 2)
+    | _ -> None
 
 and jump_next arr n i =
   if i + 1 < n then
