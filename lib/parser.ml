@@ -23,6 +23,9 @@ module Private = struct
     in
     raise (ParserError msg)
 
+  let error_at pos msg =
+    raise (ParserError (Format.asprintf "%a%s" pp_pos pos msg))
+
   (* remove next token and verify it's what we expected. if not, raise an
      error *)
   let expect expected tokens =
@@ -50,25 +53,156 @@ module Private = struct
   let enum_consts : (string, Int64.t * int) Hashtbl.t = Hashtbl.create 8
   let scope_stack : (unit -> unit) list list ref = ref []
 
+  (* Types of ordinary identifiers declared so far. This lets constant
+     expressions in array bounds and enumerators evaluate [sizeof x] without
+     needing the semantic-analysis symbol table. *)
+  let var_types : (string, Types.t) Hashtbl.t = Hashtbl.create 16
+
+  (* C tags (struct/union/enum) live in their own namespace and obey block
+     scope. Keys stored in [Types.t] are unique internal names, so an inner
+     [struct S] cannot change the layout of an outer one. *)
+  type tag_kind = Struct_tag | Enum_tag
+  type tag_binding = { key : string; kind : tag_kind; mutable defined : bool }
+
+  let tag_scopes : (string, tag_binding) Hashtbl.t list ref =
+    ref [ Hashtbl.create 8 ]
+
   let reset_env () =
     Hashtbl.reset typedefs;
     Hashtbl.reset enum_consts;
-    scope_stack := []
+    Hashtbl.reset var_types;
+    scope_stack := [];
+    tag_scopes := [ Hashtbl.create 8 ]
 
   let current_depth () = List.length !scope_stack
-  let push_scope () = scope_stack := [] :: !scope_stack
+  let current_tag_scope () = List.hd !tag_scopes
+
+  let push_scope () =
+    scope_stack := [] :: !scope_stack;
+    tag_scopes := Hashtbl.create 8 :: !tag_scopes
 
   let pop_scope () =
-    match !scope_stack with
+    (match !scope_stack with
     | frame :: rest ->
         List.iter (fun undo -> undo ()) (List.rev frame);
         scope_stack := rest
-    | [] -> ()
+    | [] -> ());
+    match !tag_scopes with
+    | _ :: (_ :: _ as rest) -> tag_scopes := rest
+    | _ -> ()
 
   let push_undo undo =
     match !scope_stack with
     | frame :: rest -> scope_stack := (undo :: frame) :: rest
     | [] -> ()
+
+  let lookup_tag name =
+    List.find_map
+      (fun frame -> Hashtbl.find_opt frame name)
+      !tag_scopes
+
+  let current_tag name = Hashtbl.find_opt (current_tag_scope ()) name
+
+  let register_tag_binding name binding =
+    Hashtbl.replace (current_tag_scope ()) name binding
+
+  let new_tag_key kind name =
+    let prefix = match kind with Struct_tag -> "struct." | Enum_tag -> "enum." in
+    let key = Unique_ids.make_named_temporary (prefix ^ name) in
+    Types.register_tag_name key name;
+    key
+
+  let create_tag_binding kind name =
+    let binding = { key = new_tag_key kind name; kind; defined = false } in
+    register_tag_binding name binding;
+    binding
+
+  (* A standalone `struct S;` declaration introduces the tag into the current
+     scope even when an outer tag with the same spelling is visible. A plain
+     `struct S *p;` reference, by contrast, keeps using the outer tag. *)
+  let ensure_current_struct_tag key =
+    let name = Types.tag_display key in
+    match current_tag name with
+    | Some binding ->
+        if binding.kind <> Struct_tag then
+          raise (ParserError ("tag '" ^ name ^ "' was previously declared as an enum"))
+        else binding.key
+    | None -> (create_tag_binding Struct_tag name).key
+
+  let register_var_type name t =
+    let previous = Hashtbl.find_opt var_types name in
+    (match !scope_stack with
+    | _ :: _ ->
+        push_undo (fun () ->
+            match previous with
+            | Some p -> Hashtbl.replace var_types name p
+            | None -> Hashtbl.remove var_types name)
+    | [] -> ());
+    Hashtbl.replace var_types name t
+
+  (* Best-effort type inference for [sizeof] operands in constant expressions
+     evaluated by the parser. It deliberately returns [None] when unsure; the
+     later type checker remains the authority for the whole expression. *)
+  let rec type_of_exp = function
+    | Ast.Constant (_, t) -> Some t
+    | Ast.Cast (t, _) -> Some t
+    | Ast.StringLiteral s -> Some (Types.Array (Types.Char, String.length s + 1))
+    | Ast.Var name -> Hashtbl.find_opt var_types name
+    | Ast.AddrOf e -> Option.map (fun t -> Types.Pointer t) (type_of_exp e)
+    | Ast.Deref e -> (
+        match type_of_exp e with
+        | Some (Types.Pointer t) -> Some t
+        | _ -> None)
+    | Ast.Dot (e, member) -> (
+        match type_of_exp e with
+        | Some (Types.Structure tag) -> (
+            match Types.get_struct_opt tag with
+            | None -> None
+            | Some def ->
+                List.find_opt
+                  (fun m -> m.Types.member_name = member)
+                  def.Types.members
+                |> Option.map (fun m -> m.Types.member_type))
+        | _ -> None)
+    | Ast.SizeOfType _ | Ast.SizeOfExp _ -> Some Types.ULong
+    | Ast.Unary (Ast.Not, _) -> Some Types.Int
+    | Ast.Unary (_, e) -> Option.map Types.promote (type_of_exp e)
+    | Ast.Binary (op, e1, e2) ->
+        if op = Ast.And || op = Ast.Or then Some Types.Int
+        else if Const_eval.is_comparison op then Some Types.Int
+        else if Const_eval.is_shift op then
+          Option.map Types.promote (type_of_exp e1)
+        else (
+          match (type_of_exp e1, type_of_exp e2) with
+          | Some t1, Some t2 -> (
+              match (op, t1, t2) with
+              | Ast.Subtract, Types.Pointer _, Types.Pointer _ -> Some Types.Long
+              | (Ast.Add | Ast.Subtract), Types.Pointer p, _ ->
+                  Some (Types.Pointer p)
+              | Ast.Add, _, Types.Pointer p -> Some (Types.Pointer p)
+              | _ when Types.is_integer t1 && Types.is_integer t2 ->
+                  Some (Types.common_type t1 t2)
+              | _ -> None)
+          | _ -> None)
+    | Ast.Assignment (lhs, _) | Ast.CompoundAssign (_, lhs, _) ->
+        type_of_exp lhs
+    | Ast.Conditional { then_result; else_result; _ } -> (
+        match (type_of_exp then_result, type_of_exp else_result) with
+        | Some (Types.Pointer _ as t1), Some (Types.Pointer _ as t2) ->
+            if t1 = t2 then Some t1 else None
+        | Some (Types.Pointer _ as t), Some _ -> Some t
+        | Some _, Some (Types.Pointer _ as t) -> Some t
+        | Some t1, Some t2 when Types.is_integer t1 && Types.is_integer t2 ->
+            Some (Types.common_type t1 t2)
+        | _ -> None)
+    | Ast.FunCall { f; _ } -> (
+        match type_of_exp f with
+        | Some (Types.FunType { ret_type; _ })
+        | Some (Types.Pointer (Types.FunType { ret_type; _ })) ->
+            Some ret_type
+        | _ -> None)
+    | Ast.PreIncr e | Ast.PreDecr e | Ast.PostIncr e | Ast.PostDecr e ->
+        type_of_exp e
 
   let is_typedef_name = function
     | T.Identifier name -> Hashtbl.mem typedefs name
@@ -434,47 +568,92 @@ module Private = struct
     loop [ spec ]
       (match spec with TSpec t -> is_type_specifier t | _ -> true)
 
-  (* "struct" <tag> [ "{" { <member> } "}" ]. A body lays out and registers
-     the struct immediately so later sizeof / array dimensions can use it. *)
+  (* "struct" <tag> [ "{" { <member> } "}" ]. Tags are scoped: an inner
+     definition gets a fresh internal key and can never mutate the layout of
+     an outer struct with the same source name. A body is laid out immediately
+     so later sizeof / array dimensions can use it. *)
   and parse_struct_specifier tokens =
+    let tag_pos = Tok_stream.position tokens in
     let _ = Tok_stream.take_token tokens in (* struct *)
     let tag = parse_id tokens in
-    if Tok_stream.peek tokens = T.OpenBrace then begin
-      let _ = Tok_stream.take_token tokens in
+    let has_body = Tok_stream.peek tokens = T.OpenBrace in
+    let binding =
+      match (has_body, current_tag tag) with
+      | true, Some binding ->
+          if binding.kind <> Struct_tag then
+            error_at tag_pos ("tag '" ^ tag ^ "' was previously declared as an enum")
+          else if binding.defined then
+            error_at tag_pos ("redefinition of struct '" ^ tag ^ "'")
+          else binding
+      | true, None -> create_tag_binding Struct_tag tag
+      | false, Some binding ->
+          if binding.kind <> Struct_tag then
+            error_at tag_pos ("tag '" ^ tag ^ "' was previously declared as an enum")
+          else binding
+      | false, None -> (
+          match lookup_tag tag with
+          | Some binding ->
+              if binding.kind <> Struct_tag then
+                error_at tag_pos
+                  ("tag '" ^ tag ^ "' was previously declared as an enum")
+              else binding
+          | None -> create_tag_binding Struct_tag tag)
+    in
+    if has_body then begin
+      let _ = Tok_stream.take_token tokens in (* { *)
       let members = parse_struct_members tokens in
       expect T.CloseBrace tokens;
-      Types.define_struct tag members;
-      Types.Structure tag
+      Types.define_struct binding.key members;
+      binding.defined <- true;
+      Types.Structure binding.key
     end
-    else Types.Structure tag
+    else Types.Structure binding.key
 
   and parse_struct_members tokens =
-    if Tok_stream.peek tokens = T.CloseBrace then []
-    else
-      let m = parse_member tokens in
-      m :: parse_struct_members tokens
+    let seen = Hashtbl.create 8 in
+    let rec loop acc =
+      if Tok_stream.peek tokens = T.CloseBrace then List.rev acc
+      else
+        let name, t = parse_member tokens in
+        if Hashtbl.mem seen name then
+          raise (ParserError ("duplicate member '" ^ name ^ "' in struct"))
+        else begin
+          Hashtbl.replace seen name ();
+          loop ((name, t) :: acc)
+        end
+    in
+    loop []
 
   and parse_member tokens =
+    let decl_pos = Tok_stream.position tokens in
     let specs = parse_specifier_list tokens in
     let base_t, storage_class = parse_type_and_storage_class specs in
     if storage_class <> None then
-      raise (ParserError "Storage class not allowed on a struct member");
+      error_at decl_pos "Storage class not allowed on a struct member";
     let decl = parse_declarator tokens in
     let name_opt, t, _ = process_declarator decl base_t in
     let name =
       match name_opt with
       | Some n -> n
-      | None -> raise (ParserError "Struct member must have a name")
+      | None -> error_at decl_pos "Struct member must have a name"
     in
     if Types.is_funtype t then
-      raise (ParserError "Struct member cannot have a function type");
+      error_at decl_pos "Struct member cannot have a function type";
+    (match t with
+    | Types.Array (_, -1) ->
+        error_at decl_pos "Flexible array members are not supported"
+    | _ when not (Types.is_complete t) ->
+        error_at decl_pos
+          ("Struct member has an incomplete type: " ^ Types.to_string t)
+    | _ -> ());
     expect T.Semicolon tokens;
     (name, t)
 
-  (* "enum" [tag] [ "{" <enumerator> {"," <enumerator>} "}" ]. Registers the
-     tag and each enumeration constant (an ordinary-identifier int constant)
-     as it is parsed, so later constant expressions can use them. *)
+  (* "enum" [tag] [ "{" <enumerator> {"," <enumerator>} "}" ]. Tags obey
+     block scope; enumerator constants remain in the ordinary namespace. A
+     defining declaration hides an outer tag of the same name. *)
   and parse_enum_specifier tokens =
+    let tag_pos = Tok_stream.position tokens in
     let _ = Tok_stream.take_token tokens in (* enum *)
     let tag =
       match Tok_stream.peek tokens with
@@ -483,16 +662,47 @@ module Private = struct
     in
     if Tok_stream.peek tokens = T.OpenBrace then begin
       let _ = Tok_stream.take_token tokens in
+      let binding =
+        match tag with
+        | None -> None
+        | Some tag -> (
+            match current_tag tag with
+            | Some binding ->
+                if binding.kind <> Enum_tag then
+                  error_at tag_pos
+                    ("tag '" ^ tag ^ "' was previously declared as a struct")
+                else if binding.defined then
+                  error_at tag_pos ("redefinition of enum '" ^ tag ^ "'")
+                else Some binding
+            | None -> Some (create_tag_binding Enum_tag tag))
+      in
       parse_enumerator_list tokens;
       expect T.CloseBrace tokens;
-      (match tag with Some t -> Types.define_enum t | None -> ());
-      (tag, true)
+      (match binding with
+      | Some binding ->
+          Types.define_enum binding.key;
+          binding.defined <- true
+      | None -> ());
+      (Option.map (fun b -> b.key) binding, true)
     end
     else
       match tag with
-      | Some t when Types.enum_defined t -> (Some t, false)
-      | Some t -> raise (ParserError ("Incomplete enum type '" ^ t ^ "'"))
-      | None -> raise (ParserError "Enum specifier requires a tag or a body")
+      | None -> error_at tag_pos "Enum specifier requires a tag or a body"
+      | Some tag -> (
+          let check binding =
+            if binding.kind <> Enum_tag then
+              error_at tag_pos
+                ("tag '" ^ tag ^ "' was previously declared as a struct")
+            else if not binding.defined then
+              error_at tag_pos ("Incomplete enum type '" ^ tag ^ "'")
+            else Some binding.key
+          in
+          match current_tag tag with
+          | Some binding -> (check binding, false)
+          | None -> (
+              match lookup_tag tag with
+              | Some binding -> (check binding, false)
+              | None -> error_at tag_pos ("Incomplete enum type '" ^ tag ^ "'")))
 
   and parse_enumerator_list tokens =
     let rec loop next_value =
@@ -501,7 +711,7 @@ module Private = struct
         if Tok_stream.peek tokens = T.EqualSign then begin
           let _ = Tok_stream.take_token tokens in
           let e = parse_exp 0 tokens in
-          match Const_eval.eval e with
+          match Const_eval.eval ~type_of:type_of_exp e with
           | Some (v, t) ->
               if not (enum_value_fits_int v t) then
                 raise
@@ -577,10 +787,12 @@ module Private = struct
     if Tok_stream.peek tokens = T.CloseBracket then -1
     else
       let e = parse_exp 0 tokens in
-      match Const_eval.eval e with
+      match Const_eval.eval ~type_of:type_of_exp e with
       | Some (v, _) ->
           if v < 0L then raise (ParserError "Array size must not be negative");
           if v = 0L then raise (ParserError "Array size must be positive");
+          if Int64.compare v (Int64.of_int max_int) > 0 then
+            raise (ParserError "Array size is too large");
           Int64.to_int v
       | None -> raise (ParserError "Array size is not a constant expression")
 
@@ -788,6 +1000,27 @@ module Private = struct
         init :: parse_initializer_list tokens
       else [ init ]
 
+  (* Best effort parser-side inference for `T a[] = ...`, used only to answer
+     later `sizeof a` in array bounds/enumerators. Semantic analysis still
+     computes the authoritative type. *)
+  and infer_parser_array_type t init =
+    match (t, init) with
+    | Types.Array (Types.Char, -1), Some (Ast.SingleInit (Ast.StringLiteral s)) ->
+        Types.Array (Types.Char, String.length s + 1)
+    | Types.Array (elem, -1), Some (Ast.CompoundInit inits) ->
+        let aggregate_elem =
+          match elem with Types.Array _ | Types.Structure _ -> true | _ -> false
+        in
+        let all_braced =
+          List.for_all
+            (function Ast.CompoundInit _ -> true | _ -> false)
+            inits
+        in
+        if (not aggregate_elem) || all_braced then
+          Types.Array (elem, List.length inits)
+        else t
+    | _ -> t
+
   (* <declaration> ::= { <specifier> } [ <declarator> ] ( <block> | ";" )
      A struct/enum definition may have no declarator. A typedef declaration
      registers its name as a type alias. *)
@@ -798,8 +1031,16 @@ module Private = struct
       match base_t with
       | Types.Structure tag ->
           let _ = Tok_stream.take_token tokens in
+          let has_struct_specifier =
+            List.exists
+              (function StructSpec _ -> true | _ -> false)
+              specifiers
+          in
+          let tag =
+            if has_struct_specifier then ensure_current_struct_tag tag else tag
+          in
           let members =
-            match Hashtbl.find_opt Types.struct_table tag with
+            match Types.get_struct_opt tag with
             | Some def ->
                 List.map
                   (fun m -> (m.Types.member_name, m.Types.member_type))
@@ -839,14 +1080,19 @@ module Private = struct
         match t with
         | Types.FunType { ret_type; _ } ->
             declare_ordinary_name name;
+            register_var_type name t;
             let params =
               match fun_params with Some p -> p | None -> []
             in
             (* parameters and the body share the function's scope *)
             push_scope ();
             List.iter
-              (fun (n, _) ->
-                match n with Some pn -> declare_ordinary_name pn | None -> ())
+              (fun (n, pt) ->
+                match n with
+                | Some pn ->
+                    declare_ordinary_name pn;
+                    register_var_type pn pt
+                | None -> ())
               params;
             let has_body = Tok_stream.peek tokens <> T.Semicolon in
             let params =
@@ -881,6 +1127,7 @@ module Private = struct
               else None
             in
             expect T.Semicolon tokens;
+            register_var_type name (infer_parser_array_type t init);
             Ast.VarDecl { name; t; storage_class; init }
 
   (* <for-init> ::= <variable-declaration> | [ <exp> ] ";" *)
@@ -953,10 +1200,13 @@ module Private = struct
     | T.KWFor ->
         let _ = Tok_stream.take_token tokens in
         let _ = expect T.OpenParen tokens in
+        (* the for-init declaration is in scope for condition, post and body *)
+        push_scope ();
         let init = parse_for_init tokens in
         let condition = parse_optional_exp T.Semicolon tokens in
         let post = parse_optional_exp T.CloseParen tokens in
         let body = parse_statement tokens in
+        pop_scope ();
         Ast.For { init; condition; post; body; id = "" }
     | T.KWGoto ->
         let _ = Tok_stream.take_token tokens in

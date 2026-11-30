@@ -71,18 +71,27 @@ let eval_binop op a b t =
   | Ast.GreaterThan -> Some (cmp ( > ))
   | Ast.GreaterOrEqual -> Some (cmp ( >= ))
 
-let rec eval = function
+let rec eval ?(type_of : Ast.exp -> Types.t option = fun _ -> None) = function
   | Ast.Constant (v, t) -> Some (v, t)
   | Ast.Cast (t, e) ->
-      Option.map (fun (v, _) -> (Types.normalize t v, t)) (eval e)
-  | Ast.SizeOfType t -> (
-      match t with
-      | Types.Void -> None
-      | _ -> Some (Int64.of_int (Types.size t), Types.ULong))
+      Option.map (fun (v, _) -> (Types.normalize t v, t)) (eval ~type_of e)
+  | Ast.SizeOfType t ->
+      if Types.is_complete t then
+        Some (Int64.of_int (Types.size t), Types.ULong)
+      else None
   | Ast.SizeOfExp e ->
-      Option.map
-        (fun (_, t) -> (Int64.of_int (Types.size t), Types.ULong))
-        (eval e)
+      (* [sizeof] does not evaluate its operand. Use the caller's type
+         information when available; keep the old constant-only fallback for
+         unit tests and already-typed ASTs. *)
+      let operand_type =
+        match type_of e with
+        | Some t -> Some t
+        | None -> Option.map snd (eval e)
+      in
+      (match operand_type with
+      | Some t when Types.is_complete t ->
+          Some (Int64.of_int (Types.size t), Types.ULong)
+      | _ -> None)
   | Ast.AddrOf _ | Ast.Deref _ -> None
   | Ast.Unary (op, e) ->
       Option.map
@@ -90,9 +99,23 @@ let rec eval = function
           let t = Types.promote t in
           (eval_unop op (Types.normalize t v) t,
            if op = Ast.Not then Types.Int else t))
-        (eval e)
+        (eval ~type_of e)
+  | Ast.Binary (Ast.And, e1, e2) -> (
+      match eval ~type_of e1 with
+      | Some (0L, _) -> Some (0L, Types.Int)
+      | Some _ -> (
+          match eval ~type_of e2 with
+          | Some (0L, _) -> Some (0L, Types.Int)
+          | Some _ -> Some (1L, Types.Int)
+          | None -> None)
+      | None -> None)
+  | Ast.Binary (Ast.Or, e1, e2) -> (
+      match eval ~type_of e1 with
+      | Some (0L, _) -> eval ~type_of e2
+      | Some _ -> Some (1L, Types.Int)
+      | None -> None)
   | Ast.Binary (op, e1, e2) -> (
-      match (eval e1, eval e2) with
+      match (eval ~type_of e1, eval ~type_of e2) with
       | Some (a, t1), Some (b, t2) ->
           let t =
             if is_shift op then Types.promote t1
@@ -103,8 +126,8 @@ let rec eval = function
           Option.map (fun v -> (v, result_type op t)) (eval_binop op a b t)
       | _ -> None)
   | Ast.Conditional { condition; then_result; else_result } -> (
-      match eval condition with
-      | Some (0L, _) -> eval else_result
-      | Some _ -> eval then_result
+      match eval ~type_of condition with
+      | Some (0L, _) -> eval ~type_of else_result
+      | Some _ -> eval ~type_of then_result
       | None -> None)
   | _ -> None
