@@ -2,15 +2,15 @@ open Assembly
 
 let param_passing_regs = Assembly.[ DI; SI; DX; CX; R8; R9 ]
 
-let size_of_type t =
-  match Types.size t with
+let size_of_type (ctx : Context.t) t =
+  match Types.size ctx.types t with
   | 1 -> Assembly.Byte
   | 2 -> Assembly.Word
   | 4 -> Assembly.Longword
   | 8 -> Assembly.Quadword
   | _ -> failwith "Internal error: bad object size"
 
-let size_of_val v = size_of_type (Tacky.type_of_val v)
+let size_of_val (ctx : Context.t) v = size_of_type ctx (Tacky.type_of_val ctx.symbols v)
 
 let convert_val = function
   | Tacky.Constant (v, _) -> Assembly.Imm v
@@ -146,13 +146,13 @@ type magic_state = {
   loads : Assembly.instruction list ref;
 }
 
-let magic_const_pseudo magic size m =
+let magic_const_pseudo (ctx : Context.t) magic size m =
   match Hashtbl.find_opt magic.consts (size, m) with
   | Some p -> p
   | None ->
       let t = if size = Assembly.Quadword then Types.Long else Types.Int in
       let p = Unique_ids.make_named_temporary "magic" in
-      Symbols.add_automatic_var p ~t;
+      Symbols.add_automatic_var ctx.symbols p ~t;
       Hashtbl.replace magic.consts (size, m) p;
       magic.loads :=
         Assembly.Mov (size, Assembly.Imm m, Assembly.Pseudo p) :: !(magic.loads);
@@ -160,7 +160,7 @@ let magic_const_pseudo magic size m =
 
 (* Emit n/d or n%d for constant d using high-half multiplies instead of idiv.
    The quotient lands in DX; remainder is n - q*d. *)
-let magic_divide ~magic ~signed size width n dst d op =
+let magic_divide (ctx : Context.t) ~magic ~signed size width n dst d op =
   let open Assembly in
   let finish q =
     if op = Tacky.Divide then q @ [ Mov (size, Reg DX, dst) ]
@@ -182,7 +182,7 @@ let magic_divide ~magic ~signed size width n dst d op =
       else []
     in
     let q =
-      [ Mov (size, n, Reg AX); MulHigh (size, Pseudo (magic_const_pseudo magic size m)) ]
+      [ Mov (size, n, Reg AX); MulHigh (size, Pseudo (magic_const_pseudo ctx magic size m)) ]
       @ addback
       @ (if s > 0 then
            [ Binary { op = Sar; size; src = Imm (Int64.of_int s); dst = Reg DX } ]
@@ -221,7 +221,7 @@ let magic_divide ~magic ~signed size width n dst d op =
     in
     let q =
       pre_instrs @ incr_instrs
-      @ [ Mov (size, n2, Reg AX); UMulHigh (size, Pseudo (magic_const_pseudo magic size m)) ]
+      @ [ Mov (size, n2, Reg AX); UMulHigh (size, Pseudo (magic_const_pseudo ctx magic size m)) ]
       @
       if post > 0 then
         [ Binary { op = Shr; size; src = Imm (Int64.of_int post); dst = Reg DX } ]
@@ -261,12 +261,12 @@ type placement = RegPlace of int * int | StackPlace of int * int
 (* Assign each arg/param to registers or a stack byte-offset. Structs consume
    ceil(size/8) registers (or stack slots); once anything goes to the stack,
    everything after it does too. Returns placements and total stack bytes. *)
-let assign_args types =
+let assign_args (ctx : Context.t) arg_types =
   let reg = ref 0 and stack = ref 0 and stack_mode = ref false in
   let placements =
     List.map
       (fun t ->
-        let size = Types.size t in
+        let size = Types.size ctx.types t in
         let is_struct = Types.is_structure t in
         let nregs = if is_struct then (size + 7) / 8 else 1 in
         let mem_struct = is_struct && size > 16 in
@@ -282,7 +282,7 @@ let assign_args types =
           reg := !reg + nregs;
           RegPlace (r, nregs)
         end)
-      types
+      arg_types
   in
   (placements, !stack)
 
@@ -312,8 +312,8 @@ let copy_chunks size =
       ])
     (chunk_sizes size)
 
-let convert_function_call f args dst =
-  let arg_types = List.map Tacky.type_of_val args in
+let convert_function_call (ctx : Context.t) f args dst =
+  let arg_types = List.map (Tacky.type_of_val ctx.symbols) args in
   (* A direct call targets a function symbol; an indirect call targets the
      value of a function pointer. *)
   let fun_ret_t ft =
@@ -324,23 +324,23 @@ let convert_function_call f args dst =
   let ret_t, call_target =
     match f with
     | Tacky.Var name
-      when match (Symbols.get name).t with
+      when match (Symbols.get ctx.symbols name).t with
            | Types.FunType _ -> true
            | _ -> false ->
-        (fun_ret_t (Symbols.get name).t, Call name)
+        (fun_ret_t (Symbols.get ctx.symbols name).t, Call name)
     | _ ->
         let ft =
-          match Tacky.type_of_val f with
+          match Tacky.type_of_val ctx.symbols f with
           | Types.Pointer ft -> ft
           | _ -> failwith "Internal error: calling a non-function"
         in
         (fun_ret_t ft, CallIndirect (convert_val f))
   in
-  let sret = Types.is_structure ret_t && Types.size ret_t > 16 in
+  let sret = Types.is_structure ret_t && Types.size ctx.types ret_t > 16 in
   let assign_types =
     if sret then Types.Pointer Types.Void :: arg_types else arg_types
   in
-  let placements, stack_bytes = assign_args assign_types in
+  let placements, stack_bytes = assign_args ctx assign_types in
   let padding = (16 - (stack_bytes mod 16)) mod 16 in
   let padding_instr = if padding = 0 then [] else [ AllocateStack padding ] in
   let arg_placements = if sret then List.tl placements else placements in
@@ -349,13 +349,13 @@ let convert_function_call f args dst =
   in
   let pass_reg arg = function
     | RegPlace (r, n) ->
-        if Types.is_structure (Tacky.type_of_val arg) then
-          let size = Types.size (Tacky.type_of_val arg) in
+        if Types.is_structure (Tacky.type_of_val ctx.symbols arg) then
+          let size = Types.size ctx.types (Tacky.type_of_val ctx.symbols arg) in
           List.concat
             (List.init n (fun i ->
                  load_struct_eightbyte (convert_val arg) size i
                    (Reg (reg_of_idx (r + i)))))
-        else [ Mov (size_of_val arg, convert_val arg, Reg (reg_of_idx r)) ]
+        else [ Mov (size_of_val ctx arg, convert_val arg, Reg (reg_of_idx r)) ]
     | StackPlace _ -> []
   in
   let reg_instrs = List.concat (List.map2 pass_reg args arg_placements) in
@@ -367,8 +367,8 @@ let convert_function_call f args dst =
   let push_one (arg, p) =
     match p with
     | StackPlace (_, nslots) ->
-        if Types.is_structure (Tacky.type_of_val arg) then
-          let size = Types.size (Tacky.type_of_val arg) in
+        if Types.is_structure (Tacky.type_of_val ctx.symbols arg) then
+          let size = Types.size ctx.types (Tacky.type_of_val ctx.symbols arg) in
           let src = convert_val arg in
           List.concat
             (List.init nslots (fun j ->
@@ -383,7 +383,7 @@ let convert_function_call f args dst =
           (match a with
           | Imm v when fits_signed32 v -> [ Push a ]
           | Reg _ -> [ Push a ]
-          | _ -> [ Mov (size_of_val arg, a, Reg AX); Push (Reg AX) ])
+          | _ -> [ Mov (size_of_val ctx arg, a, Reg AX); Push (Reg AX) ])
     | _ -> []
   in
   let stack_instrs = List.concat (List.rev_map push_one stack_args) in
@@ -397,25 +397,25 @@ let convert_function_call f args dst =
   let instructions = call @ dealloc in
   if sret then instructions
   else if Types.is_structure ret_t then
-    let size = Types.size ret_t in
+    let size = Types.size ctx.types ret_t in
     let n = (size + 7) / 8 in
     instructions
     @ store_struct_eightbyte (Reg AX) (convert_val dst) size 0
     @ (if n = 2 then store_struct_eightbyte (Reg DX) (convert_val dst) size 1 else [])
   else if ret_t = Types.Void then instructions
-  else instructions @ [ Mov (size_of_val dst, Reg AX, convert_val dst) ]
+  else instructions @ [ Mov (size_of_val ctx dst, Reg AX, convert_val dst) ]
 
-let convert_instruction ~sret ~magic = function
+let convert_instruction (ctx : Context.t) ~sret ~magic = function
   | Tacky.Copy { src; dst } ->
-      Assembly.[ Mov (size_of_val dst, convert_val src, convert_val dst) ]
+      Assembly.[ Mov (size_of_val ctx dst, convert_val src, convert_val dst) ]
   | Tacky.Return None -> (
       match sret with
       | Some sret_name -> [ Mov (Quadword, Pseudo sret_name, Reg AX); Ret ]
       | None -> [ Ret ])
   | Tacky.Return (Some tacky_val) ->
-      let t = Tacky.type_of_val tacky_val in
+      let t = Tacky.type_of_val ctx.symbols tacky_val in
       if Types.is_structure t then
-        let size = Types.size t in
+        let size = Types.size ctx.types t in
         if size > 16 then
           match sret with
           | Some sret_name ->
@@ -428,14 +428,14 @@ let convert_instruction ~sret ~magic = function
           load_struct_eightbyte (convert_val tacky_val) size 0 (Reg AX)
           @ (if n = 2 then load_struct_eightbyte (convert_val tacky_val) size 1 (Reg DX) else [])
           @ [ Ret ]
-      else [ Mov (size_of_val tacky_val, convert_val tacky_val, Reg AX); Ret ]
+      else [ Mov (size_of_val ctx tacky_val, convert_val tacky_val, Reg AX); Ret ]
   | Tacky.SignExtend { src; dst } ->
       Assembly.
         [
           SignExtend
             {
-              src_size = size_of_val src;
-              dst_size = size_of_val dst;
+              src_size = size_of_val ctx src;
+              dst_size = size_of_val ctx dst;
               src = convert_val src;
               dst = convert_val dst;
             };
@@ -445,39 +445,39 @@ let convert_instruction ~sret ~magic = function
         [
           ZeroExtend
             {
-              src_size = size_of_val src;
-              dst_size = size_of_val dst;
+              src_size = size_of_val ctx src;
+              dst_size = size_of_val ctx dst;
               src = convert_val src;
               dst = convert_val dst;
             };
         ]
   | Tacky.Truncate { src; dst } ->
       (* keeping the low bytes is just a narrow move *)
-      Assembly.[ Mov (size_of_val dst, convert_val src, convert_val dst) ]
+      Assembly.[ Mov (size_of_val ctx dst, convert_val src, convert_val dst) ]
   | Tacky.AddrOf { src; dst } ->
       (* Symbols defined in this translation unit use PC-relative addresses;
          external symbols go through the GOT so the object links as a PIE
          without text relocations. *)
       let dst = convert_val dst in
-      (match Symbols.get_opt src with
+      (match Symbols.get_opt ctx.symbols src with
       | Some { attrs = Symbols.FunAttr _; _ } ->
-          if Symbols.is_defined src then Assembly.[ Lea (Data src, dst) ]
+          if Symbols.is_defined ctx.symbols src then Assembly.[ Lea (Data src, dst) ]
           else Assembly.[ Mov (Quadword, GotPCRel src, dst) ]
       | Some { attrs = Symbols.StaticAttr _; _ } ->
-          if Symbols.is_defined src then Assembly.[ Lea (Pseudo src, dst) ]
+          if Symbols.is_defined ctx.symbols src then Assembly.[ Lea (Pseudo src, dst) ]
           else Assembly.[ Mov (Quadword, GotPCRel src, dst) ]
       | _ -> Assembly.[ Lea (Pseudo src, dst) ])
   | Tacky.Load { src; dst } ->
       Assembly.
         [
           Mov (Quadword, convert_val src, Reg R10);
-          Mov (size_of_val dst, Mem R10, convert_val dst);
+          Mov (size_of_val ctx dst, Mem R10, convert_val dst);
         ]
   | Tacky.Store { src; dst } ->
       Assembly.
         [
           Mov (Quadword, convert_val dst, Reg R10);
-          Mov (size_of_val src, convert_val src, Mem R10);
+          Mov (size_of_val ctx src, convert_val src, Mem R10);
         ]
   | Tacky.AddPtr { ptr; index; scale; dst } ->
       if scale = 1 || scale = 2 || scale = 4 || scale = 8 then
@@ -507,13 +507,13 @@ let convert_instruction ~sret ~magic = function
       let asm_dst = convert_val dst in
       Assembly.
         [
-          Cmp (size_of_val src, Imm 0L, asm_src);
-          Mov (size_of_val dst, Imm 0L, asm_dst);
+          Cmp (size_of_val ctx src, Imm 0L, asm_src);
+          Mov (size_of_val ctx dst, Imm 0L, asm_dst);
           SetCC (E, asm_dst);
         ]
   | Tacky.Unary { op; src; dst } ->
       let asm_op = convert_unop op in
-      let size = size_of_val dst in
+      let size = size_of_val ctx dst in
       Assembly.
         [ Mov (size, convert_val src, convert_val dst); Unary (asm_op, size, convert_val dst) ]
   | Tacky.Binary { op; src1; src2; dst } -> (
@@ -523,18 +523,18 @@ let convert_instruction ~sret ~magic = function
       match op with
       | Tacky.Equal | Tacky.NotEqual | Tacky.LessThan | Tacky.LessOrEqual
       | Tacky.GreaterThan | Tacky.GreaterOrEqual ->
-          let cond_code = convert_cond_code op (Tacky.type_of_val src1) in
+          let cond_code = convert_cond_code op (Tacky.type_of_val ctx.symbols src1) in
           Assembly.
             [
-              Cmp (size_of_val src1, asm_src2, asm_src1);
-              Mov (size_of_val dst, Imm 0L, asm_dst);
+              Cmp (size_of_val ctx src1, asm_src2, asm_src1);
+              Mov (size_of_val ctx dst, Imm 0L, asm_dst);
               SetCC (cond_code, asm_dst);
             ]
       | Tacky.Divide | Tacky.Mod ->
-          let size = size_of_val src1 in
-          let t = Tacky.type_of_val src1 in
+          let size = size_of_val ctx src1 in
+          let t = Tacky.type_of_val ctx.symbols src1 in
           let signed = Types.is_signed t in
-          let width = 8 * Types.size t in
+          let width = 8 * Types.size ctx.types t in
           let magic_ok d =
             d <> 0L && d <> 1L && width >= 32
             &&
@@ -545,7 +545,7 @@ let convert_instruction ~sret ~magic = function
           in
           (match src2 with
           | Tacky.Constant (d, _) when !Settings.opt_level >= 1 && magic_ok d ->
-              magic_divide ~magic ~signed size width asm_src1 asm_dst d op
+              magic_divide ctx ~magic ~signed size width asm_src1 asm_dst d op
           | _ ->
               let result_reg =
                 if op = Tacky.Divide then Assembly.AX else Assembly.DX
@@ -564,9 +564,9 @@ let convert_instruction ~sret ~magic = function
               @ Assembly.[ Mov (size, Reg result_reg, asm_dst) ])
       (* shl and shr only permit %cl or an immediate as the count operand *)
       | Tacky.ShiftLeft | Tacky.ShiftRight ->
-          let size = size_of_val dst in
+          let size = size_of_val ctx dst in
           let shift_op =
-            match (op, Types.is_signed (Tacky.type_of_val src1)) with
+            match (op, Types.is_signed (Tacky.type_of_val ctx.symbols src1)) with
             | Tacky.ShiftLeft, _ -> Assembly.Shl
             | Tacky.ShiftRight, true -> Assembly.Sar
             | Tacky.ShiftRight, false -> Assembly.Shr
@@ -577,18 +577,18 @@ let convert_instruction ~sret ~magic = function
             | Assembly.Imm v ->
                 (* mask to the width, exactly as the hardware does; defined
                    counts are below the width and pass through unchanged *)
-                let width = 8 * Types.size (Tacky.type_of_val src1) in
+                let width = 8 * Types.size ctx.types (Tacky.type_of_val ctx.symbols src1) in
                 ([], Assembly.Imm (Int64.logand v (Int64.of_int (width - 1))))
             | _ ->
-                ( [ Assembly.Mov (size_of_val src2, asm_src2, Reg Assembly.CX) ],
+                ( [ Assembly.Mov (size_of_val ctx src2, asm_src2, Reg Assembly.CX) ],
                   Assembly.Reg Assembly.CX )
           in
           Assembly.(
             (Mov (size, asm_src1, asm_dst) :: prep_count)
             @ [ Binary { op = shift_op; size; src = count_operand; dst = asm_dst } ])
       | Tacky.Multiply ->
-          let size = size_of_val dst in
-          (match (size_of_val src1, src2) with
+          let size = size_of_val ctx dst in
+          (match (size_of_val ctx src1, src2) with
           | Assembly.Quadword, Tacky.Constant (c, _)
             when c = 3L || c = 5L || c = 9L ->
               (* x*3/5/9 = lea (x,x,2/4/8): one-cycle latency vs imul *)
@@ -602,7 +602,7 @@ let convert_instruction ~sret ~magic = function
                 ])
       | _ ->
           let asm_op = convert_binop op in
-          let size = size_of_val dst in
+          let size = size_of_val ctx dst in
           Assembly.
             [
               Mov (size, asm_src1, asm_dst);
@@ -611,22 +611,22 @@ let convert_instruction ~sret ~magic = function
   | Tacky.Jump target -> Assembly.[ Jmp target ]
   | Tacky.JumpIfZero (cond, target) ->
       Assembly.
-        [ Cmp (size_of_val cond, Imm 0L, convert_val cond); JmpCC (E, target) ]
+        [ Cmp (size_of_val ctx cond, Imm 0L, convert_val cond); JmpCC (E, target) ]
   | Tacky.JumpIfNotZero (cond, target) ->
       Assembly.
-        [ Cmp (size_of_val cond, Imm 0L, convert_val cond); JmpCC (NE, target) ]
+        [ Cmp (size_of_val ctx cond, Imm 0L, convert_val cond); JmpCC (NE, target) ]
   | Tacky.Label label -> Assembly.[ Label label ]
-  | Tacky.FunCall { f; args; dst } -> convert_function_call f args dst
+  | Tacky.FunCall { f; args; dst } -> convert_function_call ctx f args dst
 
 (* copy params to their pseudoregisters *)
-let pass_params ~sret params =
-  let param_types = List.map (fun p -> (Symbols.get p).t) params in
+let pass_params (ctx : Context.t) ~sret params =
+  let param_types = List.map (fun p -> (Symbols.get ctx.symbols p).t) params in
   let assign_types =
     match sret with
     | Some _ -> Types.Pointer Types.Void :: param_types
     | None -> param_types
   in
-  let placements, _ = assign_args assign_types in
+  let placements, _ = assign_args ctx assign_types in
   let param_placements =
     match sret with Some _ -> List.tl placements | None -> placements
   in
@@ -637,48 +637,48 @@ let pass_params ~sret params =
   in
   let pass_one param = function
     | RegPlace (r, n) ->
-        if Types.is_structure (Symbols.get param).t then
-          let size = Types.size (Symbols.get param).t in
+        if Types.is_structure (Symbols.get ctx.symbols param).t then
+          let size = Types.size ctx.types (Symbols.get ctx.symbols param).t in
           List.concat
             (List.init n (fun i ->
                  store_struct_eightbyte (Reg (reg_of_idx (r + i))) (Pseudo param)
                    size i))
         else
-          [ Mov (size_of_val (Tacky.Var param), Reg (reg_of_idx r), Pseudo param) ]
+          [ Mov (size_of_val ctx (Tacky.Var param), Reg (reg_of_idx r), Pseudo param) ]
     | StackPlace (off, _) ->
-        if Types.is_structure (Symbols.get param).t then
-          let size = Types.size (Symbols.get param).t in
+        if Types.is_structure (Symbols.get ctx.symbols param).t then
+          let size = Types.size ctx.types (Symbols.get ctx.symbols param).t in
           [ Lea (Stack (16 + off), Reg R10); Lea (Pseudo param, Reg R11) ]
           @ copy_chunks size
         else
-          [ Mov (size_of_val (Tacky.Var param), Stack (16 + off), Pseudo param) ]
+          [ Mov (size_of_val ctx (Tacky.Var param), Stack (16 + off), Pseudo param) ]
   in
   sret_instr @ List.concat (List.map2 pass_one params param_placements)
 
-let convert_top_level = function
+let convert_top_level (ctx : Context.t) = function
   | Tacky.Function { name; global; body; params } ->
       let ret_t =
-        match (Symbols.get name).t with
+        match (Symbols.get ctx.symbols name).t with
         | Types.FunType { ret_type; _ } -> ret_type
         | _ -> failwith "Internal error: function has non-function type"
       in
       let sret =
-        if Types.is_structure ret_t && Types.size ret_t > 16 then begin
+        if Types.is_structure ret_t && Types.size ctx.types ret_t > 16 then begin
           let sret_name = name ^ ".sret" in
-          Symbols.add_automatic_var sret_name ~t:(Types.Pointer ret_t);
+          Symbols.add_automatic_var ctx.symbols sret_name ~t:(Types.Pointer ret_t);
           Some sret_name
         end
         else None
       in
       let magic = { consts = Hashtbl.create 8; loads = ref [] } in
       let instructions =
-        pass_params ~sret params
-        @ List.concat_map (convert_instruction ~sret ~magic) body
+        pass_params ctx ~sret params
+        @ List.concat_map (convert_instruction ctx ~sret ~magic) body
       in
       let instructions = List.rev !(magic.loads) @ instructions in
       Assembly.Function { name; global; instructions }
   | Tacky.StaticVariable { name; global; t; init } ->
       Assembly.StaticVariable { name; global; t; init }
 
-let codegen (Tacky.Program top_levels) =
-  Assembly.Program (List.map convert_top_level top_levels)
+let codegen (ctx : Context.t) (Tacky.Program top_levels) =
+  Assembly.Program (List.map (convert_top_level ctx) top_levels)

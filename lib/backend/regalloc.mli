@@ -1,4 +1,5 @@
 val allocate_function :
-  ?dot:string -> Assembly.instruction list -> Assembly.instruction list
+  Context.t -> ?dot:string -> Assembly.instruction list -> Assembly.instruction list
 
-val allocate_program : ?dump_prefix:string -> Assembly.t -> Assembly.t
+val allocate_program :
+  Context.t -> ?dump_prefix:string -> Assembly.t -> Assembly.t

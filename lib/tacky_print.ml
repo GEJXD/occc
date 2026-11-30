@@ -82,19 +82,19 @@ let pp_function_definition global name params out body =
   Format.pp_close_box out ();
   Format.pp_close_box out ()
 
-let pp_tl out = function
+let pp_tl (ctx : Context.t) out = function
   | Function { global; name; params; body } ->
       pp_function_definition global name params out body
   | StaticVariable { global; name; t; init } ->
       Format.pp_open_vbox out 0;
       if global then Format.pp_print_string out "global ";
-      Format.fprintf out "%s %s = " (Types.to_string t) name;
+      Format.fprintf out "%s %s = " (Types.to_string ctx.types t) name;
       Format.pp_print_list
         ~pp_sep:(fun out () -> Format.pp_print_string out ", ")
         (fun out piece ->
           match piece with
           | Types.InitValue (v, vt) ->
-              Format.fprintf out "%Ld:%s" v (Types.to_string vt)
+              Format.fprintf out "%Ld:%s" v (Types.to_string ctx.types vt)
           | Types.InitZero n -> Format.fprintf out "zero(%d)" n
           | Types.InitAddr (s, off, _) ->
               if off = 0 then Format.fprintf out "&%s" s
@@ -102,21 +102,21 @@ let pp_tl out = function
         out init;
       Format.pp_close_box out ()
 
-let pp_program out (Program tls) =
+let pp_program (ctx : Context.t) out (Program tls) =
   Format.pp_open_vbox out 0;
   Format.pp_print_list
     ~pp_sep:(fun out () ->
       (* print _two_ newlines b/t top levels *)
       Format.pp_print_cut out ();
       Format.pp_print_cut out ())
-    pp_tl out tls;
+    (pp_tl ctx) out tls;
   Format.pp_close_box out ();
   Format.pp_print_newline out () (* flush *)
 
-let debug_print_tacky src_filename tacky_prog =
+let debug_print_tacky (ctx : Context.t) src_filename tacky_prog =
   if !Settings.debug then (
     let tacky_file = Filename.chop_extension src_filename ^ ".debug.tacky" in
     let chan = open_out tacky_file in
     let formatter = Format.formatter_of_out_channel chan in
-    pp_program formatter tacky_prog;
+    pp_program ctx formatter tacky_prog;
     close_out chan)

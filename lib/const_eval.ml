@@ -27,10 +27,10 @@ let eval_unop op v t =
 
 (* Operands must already be converted to [t] (for shifts, [t] is the left
    operand's type and [b] is the raw count). *)
-let eval_binop op a b t =
+let eval_binop tbl op a b t =
   let signed = Types.is_signed t in
   let wrap v = Types.normalize t v in
-  let width = 8 * Types.size t in
+  let width = 8 * Types.size tbl t in
   let bool x = if x then 1L else 0L in
   let cmp op =
     let c = if signed then Int64.compare a b else Int64.unsigned_compare a b in
@@ -71,13 +71,13 @@ let eval_binop op a b t =
   | Ast.GreaterThan -> Some (cmp ( > ))
   | Ast.GreaterOrEqual -> Some (cmp ( >= ))
 
-let rec eval ?(type_of : Ast.exp -> Types.t option = fun _ -> None) = function
+let rec eval ?(type_of : Ast.exp -> Types.t option = fun _ -> None) tbl = function
   | Ast.Constant (v, t) -> Some (v, t)
   | Ast.Cast (t, e) ->
-      Option.map (fun (v, _) -> (Types.normalize t v, t)) (eval ~type_of e)
+      Option.map (fun (v, _) -> (Types.normalize t v, t)) (eval ~type_of tbl e)
   | Ast.SizeOfType t ->
-      if Types.is_complete t then
-        Some (Int64.of_int (Types.size t), Types.ULong)
+      if Types.is_complete tbl t then
+        Some (Int64.of_int (Types.size tbl t), Types.ULong)
       else None
   | Ast.SizeOfExp e ->
       (* [sizeof] does not evaluate its operand. Use the caller's type
@@ -86,11 +86,11 @@ let rec eval ?(type_of : Ast.exp -> Types.t option = fun _ -> None) = function
       let operand_type =
         match type_of e with
         | Some t -> Some t
-        | None -> Option.map snd (eval e)
+        | None -> Option.map snd (eval tbl e)
       in
       (match operand_type with
-      | Some t when Types.is_complete t ->
-          Some (Int64.of_int (Types.size t), Types.ULong)
+      | Some t when Types.is_complete tbl t ->
+          Some (Int64.of_int (Types.size tbl t), Types.ULong)
       | _ -> None)
   | Ast.AddrOf _ | Ast.Deref _ -> None
   | Ast.Unary (op, e) ->
@@ -99,35 +99,35 @@ let rec eval ?(type_of : Ast.exp -> Types.t option = fun _ -> None) = function
           let t = Types.promote t in
           (eval_unop op (Types.normalize t v) t,
            if op = Ast.Not then Types.Int else t))
-        (eval ~type_of e)
+        (eval ~type_of tbl e)
   | Ast.Binary (Ast.And, e1, e2) -> (
-      match eval ~type_of e1 with
+      match eval ~type_of tbl e1 with
       | Some (0L, _) -> Some (0L, Types.Int)
       | Some _ -> (
-          match eval ~type_of e2 with
+          match eval ~type_of tbl e2 with
           | Some (0L, _) -> Some (0L, Types.Int)
           | Some _ -> Some (1L, Types.Int)
           | None -> None)
       | None -> None)
   | Ast.Binary (Ast.Or, e1, e2) -> (
-      match eval ~type_of e1 with
-      | Some (0L, _) -> eval ~type_of e2
+      match eval ~type_of tbl e1 with
+      | Some (0L, _) -> eval ~type_of tbl e2
       | Some _ -> Some (1L, Types.Int)
       | None -> None)
   | Ast.Binary (op, e1, e2) -> (
-      match (eval ~type_of e1, eval ~type_of e2) with
+      match (eval ~type_of tbl e1, eval ~type_of tbl e2) with
       | Some (a, t1), Some (b, t2) ->
           let t =
             if is_shift op then Types.promote t1
-            else Types.common_type t1 t2
+            else Types.common_type tbl t1 t2
           in
           let a = Types.normalize t a in
           let b = if is_shift op then b else Types.normalize t b in
-          Option.map (fun v -> (v, result_type op t)) (eval_binop op a b t)
+          Option.map (fun v -> (v, result_type op t)) (eval_binop tbl op a b t)
       | _ -> None)
   | Ast.Conditional { condition; then_result; else_result } -> (
-      match eval ~type_of condition with
-      | Some (0L, _) -> eval ~type_of else_result
-      | Some _ -> eval ~type_of then_result
+      match eval ~type_of tbl condition with
+      | Some (0L, _) -> eval ~type_of tbl else_result
+      | Some _ -> eval ~type_of tbl then_result
       | None -> None)
   | _ -> None

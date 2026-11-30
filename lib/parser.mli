@@ -1,3 +1,3 @@
 exception ParserError of string
 
-val parser : Tokens.located list -> Ast.t
+val parser : Context.t -> Tokens.located list -> Ast.t

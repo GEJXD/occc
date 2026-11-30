@@ -44,8 +44,6 @@ let mode_name (opt, regalloc) =
 
 (* Compile [src] with occc in the given mode; return the executable path. *)
 let occc_exe src (opt, regalloc) =
-  Symbols.reset ();
-  Unique_ids.reset ();
   Settings.platform := Settings.Linux;
   Settings.debug := false;
   Settings.opt_level := opt;
@@ -1586,12 +1584,13 @@ let test_lexer_types _ =
 
 let test_const_eval _ =
   let e s =
+    let ctx : Context.t = Context.create () in
     let src = "int f(void){ return " ^ s ^ "; }" in
-    match Parser.parser (Lexer.lexer src) with
+    match Parser.parser ctx (Lexer.lexer src) with
     | Ast.Program
         [ Ast.FunDecl { body = Some (Ast.Block [ Ast.S (Ast.Return (Some e)) ]); _ } ]
       ->
-        Const_eval.eval e
+        Const_eval.eval ctx.types e
     | _ -> failwith "bad test expr"
   in
   assert_equal (Some (14L, Types.Int)) (e "2 + 3 * 4");
@@ -1623,9 +1622,9 @@ let test_const_eval _ =
 
 let test_fold _ =
   let open Tacky in
-  Symbols.reset ();
-  Symbols.add_automatic_var "t" ~t:Types.Int;
-  Symbols.add_automatic_var "x" ~t:Types.Int;
+  let ctx : Context.t = Context.create () in
+  Symbols.add_automatic_var ctx.symbols "t" ~t:Types.Int;
+  Symbols.add_automatic_var ctx.symbols "x" ~t:Types.Int;
   let body =
     [
       Binary
@@ -1639,17 +1638,18 @@ let test_fold _ =
       Return (Some (Var "x"));
     ]
   in
-  let folded = Tacky_opt.fold_constants body in
+  let folded = Tacky_opt.fold_constants ctx body in
   assert_equal
     [ Copy { src = Constant (5L, Types.Int); dst = Var "t" };
       Copy { src = Var "t"; dst = Var "x" };
       Return (Some (Var "x")) ]
     folded;
-  let optimized = Tacky_opt.optimize_body body in
+  let optimized = Tacky_opt.optimize_body ctx body in
   assert_equal [ Return (Some (Constant (5L, Types.Int))) ] optimized
 
 let test_unreachable _ =
   let open Tacky in
+  let ctx : Context.t = Context.create () in
   let body =
     [
       Jump "L";
@@ -1661,17 +1661,17 @@ let test_unreachable _ =
   in
   assert_equal
     [ Copy { src = Constant (3L, Types.Int); dst = Var "live" }; Return (Some (Var "live")) ]
-    (Tacky_opt.eliminate_unreachable body)
+    (Tacky_opt.eliminate_unreachable ctx body)
 
 let validate_unit src =
-  Context.reset ();
-  let ast = Parser.parser (Lexer.lexer src) in
+  let ctx : Context.t = Context.create () in
+  let ast = Parser.parser ctx (Lexer.lexer src) in
   let resolved = Resolve.resolve ast in
   let typed =
-    try Typecheck.typecheck resolved
+    try Typecheck.typecheck ctx resolved
     with Types.Incomplete_type msg -> failwith msg
   in
-  ignore (Label_loops.label_loops typed)
+  ignore (Label_loops.label_loops ctx typed)
 
 let test_semantic_errors _ =
   let validate = validate_unit in
@@ -1709,7 +1709,7 @@ let test_type_errors _ =
       false
     with Failure _ -> true);
   let parse_err src =
-    try ignore (Parser.parser (Lexer.lexer src)); false
+    try ignore (Parser.parser (Context.create ()) (Lexer.lexer src)); false
     with Parser.ParserError _ -> true
   in
   assert_bool "long long" (parse_err "long long x;");
@@ -1903,27 +1903,16 @@ let test_driver _ =
       assert_bool "foo.o produced"
         (Sys.file_exists (Filename.concat dir "foo.o")))
 
-(* ---------- context: centralized reset and scoped isolation ---------- *)
+(* ---------- context: per-compilation isolation ---------- *)
 
 let test_context _ =
-  Symbols.add_automatic_var "leak" ~t:Types.Int;
-  Context.reset ();
-  assert_bool "reset clears symbols" (Symbols.get_opt "leak" = None);
-  let inner_saw =
-    Context.with_fresh (fun () ->
-        Symbols.add_automatic_var "inner" ~t:Types.Int;
-        Symbols.get_opt "inner" <> None)
-  in
-  assert_bool "with_fresh inner sees symbol" inner_saw;
-  assert_bool "with_fresh leaves clean state" (Symbols.get_opt "inner" = None);
-  let nested =
-    Context.with_fresh (fun () ->
-        Context.with_fresh (fun () ->
-            Symbols.add_automatic_var "deep" ~t:Types.Int;
-            Symbols.get_opt "deep" <> None))
-  in
-  assert_bool "nested with_fresh" nested;
-  assert_bool "nested leaves clean" (Symbols.get_opt "deep" = None)
+  let c1 : Context.t = Context.create () in
+  let c2 : Context.t = Context.create () in
+  Symbols.add_automatic_var c1.symbols "isolated" ~t:Types.Int;
+  assert_bool "symbol visible in its own context"
+    (Symbols.get_opt c1.symbols "isolated" <> None);
+  assert_bool "independent context has independent tables"
+    (Symbols.get_opt c2.symbols "isolated" = None)
 
 (* ---------- suite ---------- *)
 

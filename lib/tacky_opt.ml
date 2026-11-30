@@ -48,19 +48,19 @@ let is_comparison = function
 
 (* A variable a callee or a pointer store may change behind our back: statics
    and anything whose address is taken. Function symbols are immutable. *)
-let is_mutable_var s =
-  match Symbols.get_opt s with
+let is_mutable_var (ctx : Context.t) s =
+  match Symbols.get_opt ctx.symbols s with
   | Some { attrs = Symbols.StaticAttr _; _ } -> true
-  | _ -> Symbols.is_address_taken s
+  | _ -> Symbols.is_address_taken ctx.symbols s
 
-let make_temp t =
+let make_temp (ctx : Context.t) t =
   let name = Unique_ids.make_temporary () in
-  Symbols.add_automatic_var name ~t;
+  Symbols.add_automatic_var ctx.symbols name ~t;
   name
 
 (* ---- Constant folding and constant-branch simplification ---- *)
 
-let fold_constants body =
+let fold_constants (ctx : Context.t) body =
   List.concat_map
     (fun instr ->
       match instr with
@@ -73,18 +73,18 @@ let fold_constants body =
       | Binary { op; src1 = Constant (a, t1); src2 = Constant (b, t2); dst } -> (
           let aop = to_ast_binop op in
           let t =
-            if Const_eval.is_shift aop then t1 else Types.common_type t1 t2
+            if Const_eval.is_shift aop then t1 else Types.common_type ctx.types t1 t2
           in
           let a = Types.normalize t a in
           let b = if Const_eval.is_shift aop then b else Types.normalize t b in
-          match Const_eval.eval_binop aop a b t with
+          match Const_eval.eval_binop ctx.types aop a b t with
           | Some v ->
               [ Copy { src = Constant (v, Const_eval.result_type aop t); dst } ]
           | None -> [ instr ])
       | SignExtend { src = Constant (v, _); dst }
       | ZeroExtend { src = Constant (v, _); dst }
       | Truncate { src = Constant (v, _); dst } ->
-          let t = type_of_val dst in
+          let t = type_of_val ctx.symbols dst in
           [ Copy { src = Constant (Types.normalize t v, t); dst } ]
       | JumpIfZero (Constant (0L, _), l) -> [ Jump l ]
       | JumpIfZero (Constant _, _) -> []
@@ -107,11 +107,11 @@ let all_ones t = Types.normalize t (-1L)
    instruction (after earlier rewrites), used to fuse unary-not and conditional
    jumps with the comparison that feeds them. New temporaries are registered in
    the symbol table like tacky_gen's. *)
-let simplify_instruction prev instr =
+let simplify_instruction (ctx : Context.t) prev instr =
   match instr with
   | Binary { op; src1; src2; dst } -> (
-      let t = type_of_val src1 in
-      let width = 8 * Types.size t in
+      let t = type_of_val ctx.symbols src1 in
+      let width = 8 * Types.size ctx.types t in
       let signed = Types.is_signed t in
       let copy src = [ Copy { src; dst } ] in
       let const v = [ Copy { src = Constant (Types.normalize t v, t); dst } ] in
@@ -180,9 +180,9 @@ let simplify_instruction prev instr =
       | Divide, _, Constant (c, _)
         when signed && is_power_of_two c && log2_exact c < width ->
           let k = log2_exact c in
-          let sign = make_temp t in
-          let mask = make_temp t in
-          let biased = make_temp t in
+          let sign = make_temp ctx t in
+          let mask = make_temp ctx t in
+          let biased = make_temp ctx t in
           [
             Binary
               { op = ShiftRight; src1; src2 = Constant (Int64.of_int (width - 1), Types.Int); dst = Var sign };
@@ -196,10 +196,10 @@ let simplify_instruction prev instr =
          bias = (x >> (w-1)) & (2^k-1); r = ((x + bias) & (2^k-1)) - bias *)
       | Mod, _, Constant (c, _)
         when signed && is_power_of_two c && log2_exact c < width ->
-          let sign = make_temp t in
-          let bias = make_temp t in
-          let biased = make_temp t in
-          let masked = make_temp t in
+          let sign = make_temp ctx t in
+          let bias = make_temp ctx t in
+          let biased = make_temp ctx t in
+          let masked = make_temp ctx t in
           [
             Binary
               { op = ShiftRight; src1; src2 = Constant (Int64.of_int (width - 1), Types.Int); dst = Var sign };
@@ -253,18 +253,18 @@ let simplify_instruction prev instr =
   | AddPtr { ptr; index = Constant (0L, _); dst; _ } -> [ Copy { src = ptr; dst } ]
   | AddPtr { ptr; index = Constant (c, _); scale; dst } ->
       (* constant byte offset: a plain add, which codegen folds into lea *)
-      let t = type_of_val ptr in
+      let t = type_of_val ctx.symbols ptr in
       [
         Binary
           { op = Add; src1 = ptr; src2 = Constant (Int64.mul c (Int64.of_int scale), t); dst };
       ]
   | _ -> [ instr ]
 
-let simplify_algebra body =
+let simplify_algebra (ctx : Context.t) body =
   let rec go prev acc = function
     | [] -> List.rev acc
     | i :: rest ->
-        let rewritten = simplify_instruction prev i in
+        let rewritten = simplify_instruction ctx prev i in
         let prev' = match List.rev rewritten with [] -> prev | last :: _ -> Some last in
         go prev' (List.rev_append rewritten acc) rest
   in
@@ -276,7 +276,7 @@ let simplify_algebra body =
    a program point. Maps are intersected at merges; definitions kill entries;
    calls and pointer stores purge anything a callee or alias could change. *)
 
-let propagate_copies body =
+let propagate_copies (ctx : Context.t) body =
   let arr = Array.of_list body in
   let n = Array.length arr in
   if n = 0 then []
@@ -319,7 +319,7 @@ let propagate_copies body =
       | Var d -> StringMap.filter (fun k v -> k <> d && v <> Var d) m
       | _ -> m
     in
-    let trackable s = not (is_mutable_var s) in
+    let trackable s = not (is_mutable_var ctx s) in
     let purge m =
       StringMap.filter
         (fun k v ->
@@ -349,7 +349,7 @@ let propagate_copies body =
             match dst with
             | Var d
               when trackable d && src' <> Var d
-                   && type_of_val src' = type_of_val dst
+                   && type_of_val ctx.symbols src' = type_of_val ctx.symbols dst
                    && (match src' with
                       | Var y -> trackable y
                       | Constant _ -> true) ->
@@ -407,7 +407,7 @@ let propagate_copies body =
 
    Retarget jumps through labels whose block is just another jump. *)
 
-let thread_jumps body =
+let thread_jumps (_ctx : Context.t) body =
   let arr = Array.of_list body in
   let n = Array.length arr in
   (* label -> the label its block unconditionally jumps to, if any *)
@@ -453,7 +453,7 @@ let thread_jumps body =
 
 (* ---- Unreachable code elimination ---- *)
 
-let eliminate_unreachable body =
+let eliminate_unreachable (_ctx : Context.t) body =
   (* drop instructions after an unconditional Jump/Return up to the next Label *)
   let rec drop_unreachable acc = function
     | [] -> List.rev acc
@@ -516,7 +516,7 @@ let instr_uses v instr =
   | JumpIfZero (x, _) | JumpIfNotZero (x, _) -> has x
   | _ -> false
 
-let rotate_loops body =
+let rotate_loops (ctx : Context.t) body =
   let arr = Array.of_list body in
   let n = Array.length arr in
   let refs_to l =
@@ -574,7 +574,7 @@ let rotate_loops body =
         | Binary { op; src1; src2; _ } -> (op, src1, src2)
         | _ -> failwith "Internal error: rotate guard"
       in
-      let t2 = make_temp Types.Int in
+      let t2 = make_temp ctx Types.Int in
       let top = match arr.(i) with Label l -> l | _ -> failwith "Internal error" in
       let bottom =
         [
@@ -592,7 +592,7 @@ let rotate_loops body =
 
 (* ---- Dead store elimination (backward liveness) ---- *)
 
-let eliminate_dead_stores body =
+let eliminate_dead_stores (ctx : Context.t) body =
   let arr = Array.of_list body in
   let n = Array.length arr in
   if n = 0 then []
@@ -684,7 +684,7 @@ let eliminate_dead_stores body =
               (* never drop stores to static variables: observable outside
                  the function *)
               StringSet.mem d live_out.(i)
-              || Symbols.is_static d
+              || Symbols.is_static ctx.symbols d
               || StringSet.mem d address_taken
           | Constant _ -> true)
       | _ -> true
@@ -728,9 +728,9 @@ let expr_vals = function
 
 let is_load_expr = function ELoad _ -> true | _ -> false
 
-let expr_trackable e =
+let expr_trackable (ctx : Context.t) e =
   List.for_all
-    (function Var x -> not (is_mutable_var x) | Constant _ -> true)
+    (function Var x -> not (is_mutable_var ctx x) | Constant _ -> true)
     (expr_vals e)
 
 let expr_of_instr instr dst_t =
@@ -752,7 +752,7 @@ let dst_of_instr = function
       Some dst
   | _ -> None
 
-let eliminate_redundant body =
+let eliminate_redundant (ctx : Context.t) body =
   let arr = Array.of_list body in
   let n = Array.length arr in
   if n = 0 then []
@@ -795,7 +795,7 @@ let eliminate_redundant body =
       | _ -> m
     in
     let invalidate_memory m =
-      ExprMap.filter (fun e _ -> (not (is_load_expr e)) && expr_trackable e) m
+      ExprMap.filter (fun e _ -> (not (is_load_expr e)) && expr_trackable ctx e) m
     in
     let meet ms =
       match ms with
@@ -815,7 +815,7 @@ let eliminate_redundant body =
           let m' = invalidate_memory m in
           let m'' =
             match (dst, src) with
-            | Var _, Var s -> ExprMap.add (ELoad (dst, type_of_val src)) s m'
+            | Var _, Var s -> ExprMap.add (ELoad (dst, type_of_val ctx.symbols src)) s m'
             | _ -> m'
           in
           (m'', instr)
@@ -825,12 +825,12 @@ let eliminate_redundant body =
         | ZeroExtend _ | Truncate _ ) as i -> (
           match dst_of_instr i with
           | Some (Var d) -> (
-              let e = expr_of_instr i (type_of_val (Var d)) in
+              let e = expr_of_instr i (type_of_val ctx.symbols (Var d)) in
               match e with
               | Some e -> (
                   match ExprMap.find_opt e m with
                   | Some t
-                    when t <> d && type_of_val (Var t) = type_of_val (Var d) ->
+                    when t <> d && type_of_val ctx.symbols (Var t) = type_of_val ctx.symbols (Var d) ->
                       (kill m (Var d), Copy { src = Var t; dst = Var d })
                   | _ -> (ExprMap.add e d (kill m (Var d)), i))
               | None -> (kill m (Var d), i))
@@ -874,14 +874,14 @@ let chunk_sizes size =
   in
   go size []
 
-let copy_aggregate src_addr dst_addr size =
+let copy_aggregate (ctx : Context.t) src_addr dst_addr size =
   let offset = ref 0 in
   List.concat_map
     (fun (chunk, chunk_t) ->
       let off = Constant (Int64.of_int !offset, Types.Long) in
-      let sp = make_temp (Types.Pointer chunk_t) in
-      let dp = make_temp (Types.Pointer chunk_t) in
-      let tmp = make_temp chunk_t in
+      let sp = make_temp ctx (Types.Pointer chunk_t) in
+      let dp = make_temp ctx (Types.Pointer chunk_t) in
+      let tmp = make_temp ctx chunk_t in
       offset := !offset + chunk;
       [
         AddPtr { ptr = src_addr; index = off; scale = 1; dst = Var sp };
@@ -891,10 +891,10 @@ let copy_aggregate src_addr dst_addr size =
       ])
     (chunk_sizes size)
 
-let addr_of_val v t =
+let addr_of_val (ctx : Context.t) v t =
   match v with
   | Var x ->
-      let a = make_temp (Types.Pointer t) in
+      let a = make_temp ctx (Types.Pointer t) in
       ([ AddrOf { src = x; dst = Var a } ], Var a)
   | Constant _ -> failwith "Internal error: aggregate constant place"
 
@@ -906,11 +906,11 @@ let addr_of_val v t =
    scalarizes the object; copies between two promoted objects become
    member-wise copies that propagation and CSE then clean up. *)
 
-let scalar_leaves t =
+let scalar_leaves (ctx : Context.t) t =
   let rec go t off prefix =
     match t with
     | Types.Structure tag ->
-        let def = Types.get_struct tag in
+        let def = Types.get_struct ctx.types tag in
         List.concat_map
           (fun m ->
             go m.Types.member_type
@@ -918,7 +918,7 @@ let scalar_leaves t =
               (prefix ^ "." ^ m.Types.member_name))
           def.Types.members
     | Types.Array (elem, n) ->
-        let es = Types.size elem in
+        let es = Types.size ctx.types elem in
         List.concat_map
           (fun i -> go elem (off + (i * es)) (prefix ^ "[" ^ string_of_int i ^ "]"))
           (List.init n (fun i -> i))
@@ -934,7 +934,7 @@ let sra_def_var instr =
       (match dst with Var d -> Some d | _ -> None)
   | _ -> None
 
-let scalar_replace_aggregates body params =
+let scalar_replace_aggregates (ctx : Context.t) body params =
   let arr = Array.of_list body in
   let param_set = StringSet.of_list params in
   let def_count = Hashtbl.create 32 in
@@ -955,7 +955,7 @@ let scalar_replace_aggregates body params =
           when (not (StringSet.mem src param_set))
                && (not (StringSet.mem src acc))
                &&
-               match Symbols.get_opt src with
+               match Symbols.get_opt ctx.symbols src with
                | Some { attrs = Symbols.LocalAttr; t } -> Types.is_aggregate t
                | _ -> false ->
             StringSet.add src acc
@@ -967,8 +967,8 @@ let scalar_replace_aggregates body params =
   let member_of = Hashtbl.create 32 in (* (V, offset) -> pseudo *)
   StringSet.iter
     (fun v ->
-      let vt = (Symbols.get v).t in
-      let leaves = scalar_leaves vt in
+      let vt = (Symbols.get ctx.symbols v).t in
+      let leaves = scalar_leaves ctx vt in
       let leaf_at off =
         List.find_opt (fun (o, _, _) -> o = off) leaves
       in
@@ -1009,12 +1009,12 @@ let scalar_replace_aggregates body params =
           match ins with
           | Load { src; dst } when is_deriv src ->
               let off = Hashtbl.find deriv (match src with Var x -> x | _ -> "") in
-              accesses := (off, Types.size (type_of_val dst)) :: !accesses;
+              accesses := (off, Types.size ctx.types (type_of_val ctx.symbols dst)) :: !accesses;
               vdrop := IntSet.add idx !vdrop
           | Store { src; dst } when is_deriv dst ->
               if is_deriv src then invalidate "store-deriv-src";
               let off = Hashtbl.find deriv (match dst with Var x -> x | _ -> "") in
-              accesses := (off, Types.size (type_of_val src)) :: !accesses;
+              accesses := (off, Types.size ctx.types (type_of_val ctx.symbols src)) :: !accesses;
               vdrop := IntSet.add idx !vdrop
           | AddPtr { ptr; index; dst; _ } when is_deriv ptr && is_deriv dst ->
               if not (match index with Constant _ -> true | _ -> false) then
@@ -1050,7 +1050,7 @@ let scalar_replace_aggregates body params =
       List.iter
         (fun (off, sz) ->
           match leaf_at off with
-          | Some (_, _, lt) when Types.size lt = sz -> ()
+          | Some (_, _, lt) when Types.size ctx.types lt = sz -> ()
           | _ -> valid := false)
         !accesses;
       if !valid && !accesses <> [] then begin
@@ -1066,7 +1066,7 @@ let scalar_replace_aggregates body params =
                 | None -> failwith "Internal error: sra leaf"
               in
               let p = v ^ ".sra" ^ string_of_int off in
-              Symbols.add_automatic_var p ~t:lt;
+              Symbols.add_automatic_var ctx.symbols p ~t:lt;
               Hashtbl.replace member_of (v, off) p;
               p
         in
@@ -1093,7 +1093,7 @@ let scalar_replace_aggregates body params =
       arr;
     List.rev !out
 
-let inline_functions top_levels =
+let inline_functions (ctx : Context.t) top_levels =
   let functions =
     List.fold_left
       (fun acc tl ->
@@ -1121,7 +1121,7 @@ let inline_functions top_levels =
   and expand name args dst depth =
     let params, body = StringMap.find name functions in
     let ret_t =
-      match (Symbols.get name).t with
+      match (Symbols.get ctx.symbols name).t with
       | Types.FunType { ret_type; _ } -> ret_type
       | _ -> Types.Void
     in
@@ -1129,15 +1129,15 @@ let inline_functions top_levels =
        symbols keep their names *)
     let rmap = ref StringMap.empty in
     let rename_var x =
-      match Symbols.get_opt x with
+      match Symbols.get_opt ctx.symbols x with
       | Some { attrs = Symbols.LocalAttr; t } -> (
           match StringMap.find_opt x !rmap with
           | Some n -> n
           | None ->
-              let n = make_temp t in
+              let n = make_temp ctx t in
               (* The clone must stay memory-backed like the original: its
                  address may be taken and stored through in the inlined body. *)
-              if Symbols.is_address_taken x then Symbols.mark_address_taken n;
+              if Symbols.is_address_taken ctx.symbols x then Symbols.mark_address_taken ctx.symbols n;
               rmap := StringMap.add x n !rmap;
               n)
       | _ -> x
@@ -1176,18 +1176,18 @@ let inline_functions top_levels =
     in
     let cont = Unique_ids.make_label "inline_cont" in
     let result_tmp =
-      if ret_t = Types.Void then None else Some (make_temp ret_t)
+      if ret_t = Types.Void then None else Some (make_temp ctx ret_t)
     in
     let arg_copies =
       List.concat
         (List.map2
            (fun p a ->
-             let pt = (Symbols.get p).t in
+             let pt = (Symbols.get ctx.symbols p).t in
              let p' = Var (rename_var p) in
              if Types.is_aggregate pt then
-               let si, sa = addr_of_val a pt in
-               let di, da = addr_of_val p' pt in
-               si @ di @ copy_aggregate sa da (Types.size pt)
+               let si, sa = addr_of_val ctx a pt in
+               let di, da = addr_of_val ctx p' pt in
+               si @ di @ copy_aggregate ctx sa da (Types.size ctx.types pt)
              else [ Copy { src = a; dst = p' } ])
            params args)
     in
@@ -1200,9 +1200,9 @@ let inline_functions top_levels =
           match result_tmp with
           | None -> [ Jump cont ]
           | Some rt when Types.is_aggregate ret_t ->
-              let si, sa = addr_of_val v ret_t in
-              let di, da = addr_of_val (Var rt) ret_t in
-              si @ di @ copy_aggregate sa da (Types.size ret_t) @ [ Jump cont ]
+              let si, sa = addr_of_val ctx v ret_t in
+              let di, da = addr_of_val ctx (Var rt) ret_t in
+              si @ di @ copy_aggregate ctx sa da (Types.size ctx.types ret_t) @ [ Jump cont ]
           | Some rt -> [ Copy { src = v; dst = Var rt }; Jump cont ])
       | i -> [ i ]
     in
@@ -1211,9 +1211,9 @@ let inline_functions top_levels =
       match result_tmp with
       | None -> []
       | Some rt when Types.is_aggregate ret_t ->
-          let si, sa = addr_of_val (Var rt) ret_t in
-          let di, da = addr_of_val dst ret_t in
-          si @ di @ copy_aggregate sa da (Types.size ret_t)
+          let si, sa = addr_of_val ctx (Var rt) ret_t in
+          let di, da = addr_of_val ctx dst ret_t in
+          si @ di @ copy_aggregate ctx sa da (Types.size ctx.types ret_t)
       | Some rt -> [ Copy { src = Var rt; dst } ]
     in
     arg_copies @ body_instrs @ [ Label cont ] @ result_copy
@@ -1224,30 +1224,30 @@ let inline_functions top_levels =
       | StaticVariable _ as sv -> sv)
     top_levels
 
-let optimize_body body =
+let optimize_body (ctx : Context.t) body =
   let rec loop body =
     let body' =
       body
-      |> fold_constants
-      |> simplify_algebra
-      |> propagate_copies
-      |> eliminate_redundant
-      |> rotate_loops
-      |> thread_jumps
-      |> eliminate_unreachable
-      |> eliminate_dead_stores
+      |> fold_constants ctx
+      |> simplify_algebra ctx
+      |> propagate_copies ctx
+      |> eliminate_redundant ctx
+      |> rotate_loops ctx
+      |> thread_jumps ctx
+      |> eliminate_unreachable ctx
+      |> eliminate_dead_stores ctx
     in
     if body' = body then body else loop body'
   in
   loop body
 
-let optimize_program (Program top_levels) =
-  let top_levels = inline_functions top_levels in
+let optimize_program (ctx : Context.t) (Program top_levels) =
+  let top_levels = inline_functions ctx top_levels in
   Program
     (List.map
        (function
          | Function f ->
-             let body = scalar_replace_aggregates f.body f.params in
-             Function { f with body = optimize_body body }
+             let body = scalar_replace_aggregates ctx f.body f.params in
+             Function { f with body = optimize_body ctx body }
          | StaticVariable _ as sv -> sv)
        top_levels)

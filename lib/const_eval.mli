@@ -9,9 +9,10 @@ val result_type : Ast.binary_operator -> Types.t -> Types.t
 val eval_unop : Ast.unary_operator -> Int64.t -> Types.t -> Int64.t
 
 val eval_binop :
-  Ast.binary_operator -> Int64.t -> Int64.t -> Types.t -> Int64.t option
+  Types.tables -> Ast.binary_operator -> Int64.t -> Int64.t -> Types.t -> Int64.t option
 
 val eval :
   ?type_of:(Ast.exp -> Types.t option) ->
+  Types.tables ->
   Ast.exp ->
   (Int64.t * Types.t) option

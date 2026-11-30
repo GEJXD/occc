@@ -11,21 +11,29 @@ type identifier_attrs =
 
 type entry = { t : Types.t; attrs : identifier_attrs }
 
-val reset : unit -> unit
-val mark_address_taken : string -> unit
-val is_address_taken : string -> bool
+(* Per-compilation symbol tables. Create with [new_tables]; owned by Context.
+   Every function takes the tables explicitly (no global state). *)
+type tables = {
+  symbols : (string, entry) Hashtbl.t;
+  address_taken : (string, unit) Hashtbl.t;
+}
 
-val add_automatic_var : string -> t:Types.t -> unit
+val new_tables : unit -> tables
+
+val mark_address_taken : tables -> string -> unit
+val is_address_taken : tables -> string -> bool
+
+val add_automatic_var : tables -> string -> t:Types.t -> unit
 
 val add_static_var :
-  string -> t:Types.t -> init:initial_value -> global:bool -> unit
+  tables -> string -> t:Types.t -> init:initial_value -> global:bool -> unit
 
-val add_fun : string -> t:Types.t -> defined:bool -> global:bool -> unit
-val get : string -> entry
-val get_opt : string -> entry option
-val is_global : string -> bool
-val is_static : string -> bool
-val bindings : unit -> (string * entry) list
-val is_defined : string -> bool
-val set_bytes_required : string -> int -> unit
-val get_bytes_required : string -> int
+val add_fun : tables -> string -> t:Types.t -> defined:bool -> global:bool -> unit
+val get : tables -> string -> entry
+val get_opt : tables -> string -> entry option
+val is_global : tables -> string -> bool
+val is_static : tables -> string -> bool
+val bindings : tables -> (string * entry) list
+val is_defined : tables -> string -> bool
+val set_bytes_required : tables -> string -> int -> unit
+val get_bytes_required : tables -> string -> int

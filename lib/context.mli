@@ -1,9 +1,7 @@
-(* Centralized lifecycle for the mutable per-compilation state. *)
+(* Explicit per-compilation context owning the layout and symbol tables.
+   Created fresh per translation unit and threaded through every pass; there is
+   no global compilation state. *)
 
-(* Reset every piece of per-compilation state (symbols, type/tag tables,
-   temporary-name counter, type-checker context). *)
-val reset : unit -> unit
+type t = { types : Types.tables; symbols : Symbols.tables }
 
-(* [with_fresh f] resets state, runs [f], and resets state again afterwards,
-   so [f] runs in an isolated clean compilation environment. *)
-val with_fresh : (unit -> 'a) -> 'a
+val create : unit -> t

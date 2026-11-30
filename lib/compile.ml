@@ -3,43 +3,45 @@ let read_source src_file =
 
 let run_lex src_file source = Lexer.lexer ~file:src_file source
 
-let run_parse tokens =
-  let ast = Parser.parser tokens in
-  if !Settings.debug then Ast_print.print_program ast;
+let run_parse ctx tokens =
+  let ast = Parser.parser ctx tokens in
+  if !Settings.debug then Ast_print.print_program ctx ast;
   ast
 
-let run_validate ast =
+let run_validate ctx ast =
   let resolved = Resolve.resolve ast in
-  let typed = Typecheck.typecheck resolved in
-  Label_loops.label_loops typed
+  let typed = Typecheck.typecheck ctx resolved in
+  Label_loops.label_loops ctx typed
 
-let run_tacky base ast =
-  let tacky = Tacky_gen.tacky_gen ast in
-  Tacky_print.debug_print_tacky base tacky;
+let run_tacky ctx base ast =
+  let tacky = Tacky_gen.tacky_gen ctx ast in
+  Tacky_print.debug_print_tacky ctx base tacky;
   tacky
 
-let run_codegen base tacky =
+let run_codegen ctx base tacky =
   let tacky =
-    if !Settings.opt_level >= 1 then Tacky_opt.optimize_program tacky else tacky
+    if !Settings.opt_level >= 1 then Tacky_opt.optimize_program ctx tacky
+    else tacky
   in
-  let asm = Codegen.codegen tacky in
+  let asm = Codegen.codegen ctx tacky in
   if !Settings.debug then
-    Emit.emit (Filename.chop_extension base ^ ".prealloc.debug.s") asm;
+    Emit.emit ctx (Filename.chop_extension base ^ ".prealloc.debug.s") asm;
   let asm =
-    if !Settings.regalloc then Regalloc.allocate_program ~dump_prefix:base asm
+    if !Settings.regalloc then
+      Regalloc.allocate_program ctx ~dump_prefix:base asm
     else asm
   in
-  let asm = Replace_pseudos.replace_pseudos asm in
+  let asm = Replace_pseudos.replace_pseudos ctx asm in
   let asm = Instruction_fixup.fixup_program asm in
   let asm = Peephole.optimize_program asm in
-  let asm = Instruction_fixup.layout_frame_program asm in
+  let asm = Instruction_fixup.layout_frame_program ctx asm in
   if !Settings.debug then
-    Emit.emit (Filename.chop_extension base ^ ".postalloc.debug.s") asm;
+    Emit.emit ctx (Filename.chop_extension base ^ ".postalloc.debug.s") asm;
   asm
 
-let emit_assembly base asm =
+let emit_assembly ctx base asm =
   let asm_filename = Filename.chop_extension base ^ ".s" in
-  Emit.emit asm_filename asm
+  Emit.emit ctx asm_filename asm
 
 (* 管道状态：表示当前执行到哪一阶段及其结果 *)
 type pipeline_state =
@@ -65,35 +67,35 @@ let required_rank = function
   | Settings.Codegen | Settings.Assembly | Settings.Obj | Settings.Executable ->
       4
 
-let advance base = function
-  | After_lex tokens -> After_parse (run_parse tokens)
-  | After_parse ast -> After_validate (run_validate ast)
-  | After_validate ast -> After_tacky (run_tacky base ast)
-  | After_tacky tacky -> After_codegen (run_codegen base tacky)
+let advance ctx base = function
+  | After_lex tokens -> After_parse (run_parse ctx tokens)
+  | After_parse ast -> After_validate (run_validate ctx ast)
+  | After_validate ast -> After_tacky (run_tacky ctx base ast)
+  | After_tacky tacky -> After_codegen (run_codegen ctx base tacky)
   | After_codegen _ -> assert false
 
-let rec run_until target base state =
+let rec run_until ctx target base state =
   if state_rank state >= required_rank target then state
-  else run_until target base (advance base state)
+  else run_until ctx target base (advance ctx base state)
 
 let compile ?base stage src_file =
   let base = Option.value base ~default:src_file in
-  (* each source file is its own translation unit *)
-  Context.reset ();
+  (* each source file is its own translation unit, with its own context *)
+  let ctx = Context.create () in
   let state =
-    run_until stage base
+    run_until ctx stage base
       (After_lex (run_lex base (read_source src_file)))
   in
   match (state, stage) with
   | After_codegen asm, (Settings.Assembly | Settings.Obj | Settings.Executable)
     ->
-      emit_assembly base asm
+      emit_assembly ctx base asm
   | After_lex tokens, Settings.Lex ->
       List.iter
         (fun { Tokens.token; pos } ->
           Printf.printf "%s:%d:%d: %s\n" pos.Lexing.pos_fname
             pos.Lexing.pos_lnum
             (pos.Lexing.pos_cnum - pos.Lexing.pos_bol + 1)
-            (Lexer.token_to_string token))
+            (Lexer.token_to_string ctx.types token))
         tokens
   | _ -> ()

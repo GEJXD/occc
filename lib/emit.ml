@@ -76,10 +76,10 @@ let show_label label =
 let show_local_label label =
   match !Settings.platform with OS_X -> "L" ^ label | Linux -> ".L" ^ label
 
-let show_fn_name f =
+let show_fn_name (ctx : Context.t) f =
   match !Settings.platform with
   | OS_X -> "_" ^ f
-  | Linux -> if Symbols.is_defined f then f else f ^ "@PLT"
+  | Linux -> if Symbols.is_defined ctx.symbols f then f else f ^ "@PLT"
 
 let show_operand size = function
   | Reg reg -> show_reg size reg
@@ -152,7 +152,7 @@ let show_movzx ss ds =
 
 (* [used] is the list of callee-saved registers this function touches; the
    epilogue must restore them before returning. *)
-let emit_instruction chan used = function
+let emit_instruction ctx chan used = function
   | Mov (Quadword, Imm i, Reg reg) when not (fits_signed32 i) ->
       (* 64-bit immediates beyond signed 32 bits need movabs *)
       Printf.fprintf chan "\tmovabsq $%Ld, %s\n" i (show_reg Quadword reg)
@@ -231,7 +231,7 @@ let emit_instruction chan used = function
   | AllocateStack i -> Printf.fprintf chan "\tsubq $%d, %%rsp\n\n" i
   | DeallocateStack i -> Printf.fprintf chan "\taddq $%d, %%rsp\n\n" i
   | Push op -> Printf.fprintf chan "\tpushq %s\n" (show_quadword_operand op)
-  | Call f -> Printf.fprintf chan "\tcall %s\n" (show_fn_name f)
+  | Call f -> Printf.fprintf chan "\tcall %s\n" (show_fn_name ctx f)
   | CallIndirect op ->
       Printf.fprintf chan "\tcall *%s\n" (show_quadword_operand op)
   | Ret ->
@@ -251,7 +251,7 @@ let emit_instruction chan used = function
 let emit_global_directive chan global label =
   if global then Printf.fprintf chan "\t.globl %s\n" label else ()
 
-let emit_top_level chan = function
+let emit_top_level (ctx : Context.t) chan = function
   | Function { name; global; instructions } ->
       let label = show_label name in
       let used = used_callee_saved instructions in
@@ -261,11 +261,11 @@ let emit_top_level chan = function
       List.iter
         (fun r -> Printf.fprintf chan "\tpushq %s\n" (show_reg Quadword r))
         used;
-      List.iter (emit_instruction chan used) instructions
+      List.iter (emit_instruction ctx chan used) instructions
   | StaticVariable { name; global; t; init } ->
       let label = show_label name in
-      let size = Types.size t in
-      let align = Types.alignment t in
+      let size = Types.size ctx.types t in
+      let align = Types.alignment ctx.types t in
       emit_global_directive chan global label;
       let all_zero =
         List.for_all (function Types.InitZero _ -> true | _ -> false) init
@@ -281,7 +281,7 @@ let emit_top_level chan = function
             match piece with
             | Types.InitValue (v, vt) ->
                 let directive =
-                  match Types.size vt with
+                  match Types.size ctx.types vt with
                   | 1 -> ".byte"
                   | 2 -> ".short"
                   | 4 -> ".long"
@@ -310,8 +310,8 @@ let emit_stack_note chan =
   | OS_X -> ()
   | Linux -> Printf.fprintf chan "\t.section .note.GNU-stack,\"\",@progbits\n"
 
-let emit assembly_file (Program top_levels) =
+let emit (ctx : Context.t) assembly_file (Program top_levels) =
   let output_channel = open_out assembly_file in
-  List.iter (emit_top_level output_channel) top_levels;
+  List.iter (emit_top_level ctx output_channel) top_levels;
   emit_stack_note output_channel;
   close_out output_channel

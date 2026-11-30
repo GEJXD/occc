@@ -168,7 +168,7 @@ let fixup_program (Program top_levels) =
    callee-saved set that sizes and aligns the frame must match the set the
    emitter actually saves. Peephole can drop the last use of a callee-saved
    register, so computing the frame earlier could misalign rsp at call sites. *)
-let layout_frame_tl = function
+let layout_frame_tl (ctx : Context.t) = function
   | Function { name; global; instructions } ->
       let n_callee = List.length (used_callee_saved instructions) in
       (* The prologue saves callee-saved registers at rbp-8 .. rbp-8n. Local
@@ -181,7 +181,7 @@ let layout_frame_tl = function
         | other -> other
       in
       let shifted = List.map (map_operands shift_operand) instructions in
-      let stack_bytes = -Symbols.get_bytes_required name in
+      let stack_bytes = -Symbols.get_bytes_required ctx.symbols name in
       let frame = Rounding.round_away_from_zero 16 stack_bytes in
       (* an odd number of callee-saved pushes misaligns rsp by 8; compensate
          so rsp stays 16-byte aligned at call sites *)
@@ -190,5 +190,5 @@ let layout_frame_tl = function
       Function { name; global; instructions = prologue @ shifted }
   | static_var -> static_var
 
-let layout_frame_program (Program top_levels) =
-  Program (List.map layout_frame_tl top_levels)
+let layout_frame_program (ctx : Context.t) (Program top_levels) =
+  Program (List.map (layout_frame_tl ctx) top_levels)

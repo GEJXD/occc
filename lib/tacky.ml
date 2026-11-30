@@ -77,6 +77,6 @@ type top_level =
 
 type t = Program of top_level list [@@deriving show]
 
-let type_of_val = function
+let type_of_val symbols = function
   | Constant (_, t) -> t
-  | Var s -> (Symbols.get s).t
+  | Var s -> (Symbols.get symbols s).t

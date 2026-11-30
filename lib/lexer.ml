@@ -429,10 +429,10 @@ let lexer ?(file = "<input>") (input : string) : Tokens.located list =
   in
   loop []
 
-let token_to_string = function
+let token_to_string tbl = function
   | Tokens.Identifier s -> Printf.sprintf "identifier(%s)" s
   | Tokens.Constant (v, t) ->
-      Printf.sprintf "constant(%Ld:%s)" v (Types.to_string t)
+      Printf.sprintf "constant(%Ld:%s)" v (Types.to_string tbl t)
   | Tokens.StringLiteral s -> Printf.sprintf "string(%S)" s
   | Tokens.KWInt -> "int"
   | Tokens.KWLong -> "long"

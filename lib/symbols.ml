@@ -15,73 +15,74 @@ type identifier_attrs =
    variables *)
 type entry = { t : Types.t; attrs : identifier_attrs }
 
-let (symbol_table : (string, entry) Hashtbl.t) = Hashtbl.create 20
+(* Per-compilation symbol tables, owned by the caller (see Context). No global
+   state: every function takes the tables explicitly. *)
+type tables = {
+  symbols : (string, entry) Hashtbl.t;
+  address_taken : (string, unit) Hashtbl.t;
+}
+
+let new_tables () =
+  { symbols = Hashtbl.create 20; address_taken = Hashtbl.create 8 }
 
 (* Variables whose address is taken must live in memory, never registers. *)
-let address_taken : (string, unit) Hashtbl.t = Hashtbl.create 8
+let mark_address_taken tbl name = Hashtbl.replace tbl.address_taken name ()
+let is_address_taken tbl name = Hashtbl.mem tbl.address_taken name
 
-let mark_address_taken name = Hashtbl.replace address_taken name ()
-let is_address_taken name = Hashtbl.mem address_taken name
-
-(* Clear the tables; used between compilations (tests, multi-file driver). *)
-let reset () =
-  Hashtbl.reset symbol_table;
-  Hashtbl.reset address_taken
-
-let modify k f =
-  let v = Hashtbl.find symbol_table k in
+let modify tbl k f =
+  let v = Hashtbl.find tbl.symbols k in
   let v' = f v in
-  Hashtbl.replace symbol_table k v'
+  Hashtbl.replace tbl.symbols k v'
 
 (* since global declarations can present much times, we use replace instead of
    add to avoid entry presents more than once *)
-let add_automatic_var name ~t =
-  Hashtbl.replace symbol_table name { t; attrs = LocalAttr }
+let add_automatic_var tbl name ~t =
+  Hashtbl.replace tbl.symbols name { t; attrs = LocalAttr }
 
-let add_static_var name ~t ~init ~global =
+let add_static_var tbl name ~t ~init ~global =
   let var_attr = StaticAttr { init; global } in
-  Hashtbl.replace symbol_table name { t; attrs = var_attr }
+  Hashtbl.replace tbl.symbols name { t; attrs = var_attr }
 
-let add_fun name ~t ~defined ~global =
+let add_fun tbl name ~t ~defined ~global =
   let fun_attr = FunAttr { global; defined; stack_frame_size = 0 } in
-  Hashtbl.replace symbol_table name { t; attrs = fun_attr }
+  Hashtbl.replace tbl.symbols name { t; attrs = fun_attr }
 
-let get name = Hashtbl.find symbol_table name
-let get_opt name = Hashtbl.find_opt symbol_table name
+let get tbl name = Hashtbl.find tbl.symbols name
+let get_opt tbl name = Hashtbl.find_opt tbl.symbols name
 
-let is_global name =
-  match (get name).attrs with
+let is_global tbl name =
+  match (get tbl name).attrs with
   | LocalAttr -> false
   | StaticAttr { global; _ } -> global
   | FunAttr { global; _ } -> global
 
 (* check for storage duration *)
-let is_static name =
+let is_static tbl name =
   try
-    match (get name).attrs with
+    match (get tbl name).attrs with
     | LocalAttr -> false
     | StaticAttr _ -> true
     | FunAttr _ ->
         failwith "Internal error: functions do not have storage duration"
   with Not_found -> false
 
-let bindings () = Hashtbl.to_seq symbol_table |> List.of_seq
-let is_defined name =
-  match get_opt name with
+let bindings tbl = Hashtbl.to_seq tbl.symbols |> List.of_seq
+let is_defined tbl name =
+  match get_opt tbl name with
   | Some { attrs = FunAttr { defined; _ }; _ } -> defined
   | Some { attrs = StaticAttr { init; _ }; _ } -> init <> NoInitializer
   | _ -> false
 
 (* management function stack frame size *)
-let set_bytes_required name bytes_requires =
+let set_bytes_required tbl name bytes_requires =
   let update_bytes = function
     | { t; attrs = FunAttr f } ->
         { t; attrs = FunAttr { f with stack_frame_size = bytes_requires } }
     | _ -> failwith "Internal error: not a function"
   in
-  modify name update_bytes
+  modify tbl name update_bytes
 
-let get_bytes_required name =
-  match Hashtbl.find symbol_table name with
+let get_bytes_required tbl name =
+  match Hashtbl.find tbl.symbols name with
   | { attrs = FunAttr f; _ } -> f.stack_frame_size
   | _ -> failwith "Internal error: not a function"

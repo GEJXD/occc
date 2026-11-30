@@ -18,15 +18,17 @@ module StringMap = Map.Make (String)
 
 let k = List.length allocatable_regs
 
-let node_of_operand = function
+let node_of_operand (ctx : Context.t) = function
   | Reg r -> Some (Node.Hard r)
   | Pseudo s ->
-      if Symbols.is_static s || Symbols.is_address_taken s
-         || Types.is_aggregate (Symbols.get s).t then None
+      if Symbols.is_static ctx.symbols s
+         || Symbols.is_address_taken ctx.symbols s
+         || Types.is_aggregate (Symbols.get ctx.symbols s).t then None
       else Some (Node.Pseudo s)
   | Imm _ | Stack _ | Data _ | Mem _ | GotPCRel _ -> None
 
-let nodes_of_operands ops = List.filter_map node_of_operand ops
+let nodes_of_operands (ctx : Context.t) ops =
+  List.filter_map (node_of_operand ctx) ops
 
 let ensure_node g n =
   if not (Hashtbl.mem g n) then Hashtbl.replace g n NodeSet.empty
@@ -39,39 +41,41 @@ let add_edge g u v =
     Hashtbl.replace g v (NodeSet.add u (Hashtbl.find g v))
   end
 
-let uses_defs instr =
+let uses_defs (ctx : Context.t) instr =
   let hard r = Node.Hard r in
   match instr with
   | Mov (_, src, dst) ->
       let mem_use = match src with Mem r -> [ hard r ] | _ -> [] in
-      (mem_use @ nodes_of_operands [ src ], nodes_of_operands [ dst ])
-  | Unary (_, _, dst) -> (nodes_of_operands [ dst ], nodes_of_operands [ dst ])
+      (mem_use @ nodes_of_operands ctx [ src ], nodes_of_operands ctx [ dst ])
+  | Unary (_, _, dst) ->
+      (nodes_of_operands ctx [ dst ], nodes_of_operands ctx [ dst ])
   | Binary { src; dst; _ } ->
-      (nodes_of_operands [ src; dst ], nodes_of_operands [ dst ])
-  | Cmp (_, a, b) -> (nodes_of_operands [ a; b ], [])
+      (nodes_of_operands ctx [ src; dst ], nodes_of_operands ctx [ dst ])
+  | Cmp (_, a, b) -> (nodes_of_operands ctx [ a; b ], [])
   | Idiv (_, op) | Div (_, op) ->
-      (hard AX :: nodes_of_operands [ op ], [ hard AX; hard DX ])
-  | Test (_, op) -> (nodes_of_operands [ op ], [])
+      (hard AX :: nodes_of_operands ctx [ op ], [ hard AX; hard DX ])
+  | Test (_, op) -> (nodes_of_operands ctx [ op ], [])
   | MulHigh (_, op) | UMulHigh (_, op) ->
-      (hard AX :: nodes_of_operands [ op ], [ hard AX; hard DX ])
+      (hard AX :: nodes_of_operands ctx [ op ], [ hard AX; hard DX ])
   | LeaIndexed (base, index, _, dst) ->
-      (nodes_of_operands [ base; index ], nodes_of_operands [ dst ])
+      (nodes_of_operands ctx [ base; index ], nodes_of_operands ctx [ dst ])
   | Cdq _ -> ([ hard AX ], [ hard DX ])
   | SignExtend { src; dst; _ } | ZeroExtend { src; dst; _ } ->
-      (nodes_of_operands [ src ], nodes_of_operands [ dst ])
+      (nodes_of_operands ctx [ src ], nodes_of_operands ctx [ dst ])
   | Movsx (_, _, a, b) | Movzx (_, _, a, b) ->
-      (nodes_of_operands [ a ], nodes_of_operands [ b ])
-  | Lea (src, dst) -> (nodes_of_operands [ src ], nodes_of_operands [ dst ])
-  | SetCC (_, op) -> ([], nodes_of_operands [ op ])
-  | Push op -> (nodes_of_operands [ op ], [])
+      (nodes_of_operands ctx [ a ], nodes_of_operands ctx [ b ])
+  | Lea (src, dst) ->
+      (nodes_of_operands ctx [ src ], nodes_of_operands ctx [ dst ])
+  | SetCC (_, op) -> ([], nodes_of_operands ctx [ op ])
+  | Push op -> (nodes_of_operands ctx [ op ], [])
   | Ret -> ([ hard AX ], [])
   | Call _ -> ([], List.map hard caller_saved_regs)
   | CallIndirect op ->
-      (nodes_of_operands [ op ], List.map hard caller_saved_regs)
+      (nodes_of_operands ctx [ op ], List.map hard caller_saved_regs)
   | Jmp _ | JmpCC _ | Label _ | AllocateStack _ | DeallocateStack _ -> ([], [])
 
 (* Backward liveness dataflow over the instruction array. *)
-let liveness instructions =
+let liveness (ctx : Context.t) instructions =
   let arr = Array.of_list instructions in
   let n = Array.length arr in
   let label_idx =
@@ -108,7 +112,7 @@ let liveness instructions =
           (fun acc j -> NodeSet.union acc live_in.(j))
           NodeSet.empty (succ i)
       in
-      let uses, defs = uses_defs arr.(i) in
+      let uses, defs = uses_defs ctx arr.(i) in
       let ins =
         NodeSet.union (NodeSet.of_list uses)
           (NodeSet.diff out (NodeSet.of_list defs))
@@ -123,7 +127,7 @@ let liveness instructions =
   done;
   (arr, live_out)
 
-let build_graph arr live_out =
+let build_graph (ctx : Context.t) arr live_out =
   let g = Hashtbl.create 64 in
   (* hardware registers always interfere with one another *)
   let hard_nodes = List.map (fun r -> Node.Hard r) allocatable_regs in
@@ -133,12 +137,12 @@ let build_graph arr live_out =
     hard_nodes;
   Array.iteri
     (fun i instr ->
-      let uses, defs = uses_defs instr in
+      let uses, defs = uses_defs ctx instr in
       List.iter (ensure_node g) (uses @ defs);
       let out = live_out.(i) in
       (* a Mov's destination need not interfere with its source *)
       let mov_src =
-        match instr with Mov (_, src, _) -> node_of_operand src | _ -> None
+        match instr with Mov (_, src, _) -> node_of_operand ctx src | _ -> None
       in
       List.iter
         (fun d ->
@@ -168,19 +172,20 @@ let rec find uf n =
       Hashtbl.replace uf n r;
       r
 
-let coalesce g arr =
+let coalesce (ctx : Context.t) g arr =
   let uf = Hashtbl.create 64 in
   let adj n = try Hashtbl.find g n with Not_found -> NodeSet.empty in
   let degree n = NodeSet.cardinal (adj n) in
   let same_size a b =
-    Types.size (Symbols.get a).t = Types.size (Symbols.get b).t
+    Types.size ctx.types (Symbols.get ctx.symbols a).t
+    = Types.size ctx.types (Symbols.get ctx.symbols b).t
   in
   let movs =
     Array.to_list arr
     |> List.filter_map (fun instr ->
            match instr with
            | Mov (_, Pseudo a, Pseudo b) when a <> b -> (
-               match (node_of_operand (Pseudo a), node_of_operand (Pseudo b)) with
+               match (node_of_operand ctx (Pseudo a), node_of_operand ctx (Pseudo b)) with
                | Some na, Some nb when same_size a b -> Some (na, nb)
                | _ -> None)
            | _ -> None)
@@ -226,7 +231,7 @@ let coalesce g arr =
   uf
 
 (* Use/def frequency per pseudo: cheap spill-cost estimate. *)
-let spill_costs arr =
+let spill_costs (ctx : Context.t) arr =
   let tbl = Hashtbl.create 64 in
   let bump n =
     match n with
@@ -237,7 +242,7 @@ let spill_costs arr =
   in
   Array.iter
     (fun instr ->
-      let uses, defs = uses_defs instr in
+      let uses, defs = uses_defs ctx instr in
       List.iter bump uses;
       List.iter bump defs)
     arr;
@@ -351,16 +356,16 @@ let dump_dot filename g =
   Printf.fprintf chan "}\n";
   close_out chan
 
-let allocate_function ?dot instructions =
-  let arr, live_out = liveness instructions in
-  let g = build_graph arr live_out in
-  let uf = coalesce g arr in
+let allocate_function (ctx : Context.t) ?dot instructions =
+  let arr, live_out = liveness ctx instructions in
+  let g = build_graph ctx arr live_out in
+  let uf = coalesce ctx g arr in
   let pseudos = pseudos_of_graph g in
-  let colors = color ~cost:(spill_costs arr) g pseudos in
+  let colors = color ~cost:(spill_costs ctx arr) g pseudos in
   (match dot with Some f -> dump_dot f g | None -> ());
   List.map (rewrite_instruction uf colors) instructions
 
-let allocate_program ?dump_prefix (Program top_levels) =
+let allocate_program (ctx : Context.t) ?dump_prefix (Program top_levels) =
   Program
     (List.map
        (function
@@ -374,6 +379,6 @@ let allocate_program ?dump_prefix (Program top_levels) =
                | _ -> None
              in
              Function
-               { f with instructions = allocate_function ?dot f.instructions }
+               { f with instructions = allocate_function ctx ?dot f.instructions }
          | StaticVariable _ as sv -> sv)
        top_levels)

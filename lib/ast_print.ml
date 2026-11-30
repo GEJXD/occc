@@ -56,119 +56,119 @@ let print_compound_operator op =
 
 (* ========== Expression Printing ========== *)
 
-let rec print_exp ?(indent = 0) exp =
+let rec print_exp (ctx : Context.t) ?(indent = 0) exp =
   print_indent indent;
   match exp with
-  | Constant (n, t) -> printf "Constant(%Ld:%s)\n" n (Types.to_string t)
+  | Constant (n, t) -> printf "Constant(%Ld:%s)\n" n (Types.to_string ctx.types t)
   | Cast (t, e) ->
-      printf "Cast(%s,\n" (Types.to_string t);
-      print_exp ~indent:(indent + 1) e;
+      printf "Cast(%s,\n" (Types.to_string ctx.types t);
+      print_exp ctx ~indent:(indent + 1) e;
       print_indent indent;
       printf ")\n"
   | Var name -> printf "Var(\"%s\")\n" name
   | AddrOf e ->
       printf "AddrOf(\n";
-      print_exp ~indent:(indent + 1) e;
+      print_exp ctx ~indent:(indent + 1) e;
       print_indent indent;
       printf ")\n"
   | Deref e ->
       printf "Deref(\n";
-      print_exp ~indent:(indent + 1) e;
+      print_exp ctx ~indent:(indent + 1) e;
       print_indent indent;
       printf ")\n"
   | StringLiteral s -> printf "StringLiteral(%S)\n" s
   | Dot (e, member) ->
       printf "Dot(%s,\n" member;
-      print_exp ~indent:(indent + 1) e;
+      print_exp ctx ~indent:(indent + 1) e;
       print_indent indent;
       printf ")\n"
-  | SizeOfType t -> printf "SizeOfType(%s)\n" (Types.to_string t)
+  | SizeOfType t -> printf "SizeOfType(%s)\n" (Types.to_string ctx.types t)
   | SizeOfExp e ->
       printf "SizeOfExp(\n";
-      print_exp ~indent:(indent + 1) e;
+      print_exp ctx ~indent:(indent + 1) e;
       print_indent indent;
       printf ")\n"
   | Unary (op, operand) ->
       let op_str = print_unary_operator op in
       printf "Unary(%s,\n" op_str;
-      print_exp ~indent:(indent + 1) operand;
+      print_exp ctx ~indent:(indent + 1) operand;
       print_indent indent;
       printf ")\n"
   | Binary (op, left, right) ->
       let op_str = print_binary_operator op in
       printf "Binary(%s,\n" op_str;
-      print_exp ~indent:(indent + 1) left;
-      print_exp ~indent:(indent + 1) right;
+      print_exp ctx ~indent:(indent + 1) left;
+      print_exp ctx ~indent:(indent + 1) right;
       print_indent indent;
       printf ")\n"
   | Assignment (lhs, rhs) ->
       printf "Assignment(\n";
-      print_exp ~indent:(indent + 1) lhs;
-      print_exp ~indent:(indent + 1) rhs;
+      print_exp ctx ~indent:(indent + 1) lhs;
+      print_exp ctx ~indent:(indent + 1) rhs;
       print_indent indent;
       printf ")\n"
   | CompoundAssign (op, lhs, rhs) ->
       let op_str = print_compound_operator op in
       printf "CompoundAssign(%s,\n" op_str;
-      print_exp ~indent:(indent + 1) lhs;
-      print_exp ~indent:(indent + 1) rhs;
+      print_exp ctx ~indent:(indent + 1) lhs;
+      print_exp ctx ~indent:(indent + 1) rhs;
       print_indent indent;
       printf ")\n"
   | Conditional { condition; then_result; else_result } ->
       printf "Conditional {\n";
       print_indent (indent + 1);
       printf "condition = \n";
-      print_exp ~indent:(indent + 2) condition;
+      print_exp ctx ~indent:(indent + 2) condition;
       print_indent (indent + 1);
       printf "then_result = \n";
-      print_exp ~indent:(indent + 2) then_result;
+      print_exp ctx ~indent:(indent + 2) then_result;
       print_indent (indent + 1);
       printf "else_result = \n";
-      print_exp ~indent:(indent + 2) else_result;
+      print_exp ctx ~indent:(indent + 2) else_result;
       print_indent indent;
       printf "}\n"
   | FunCall { f; args } ->
       printf "FunctionCall {\n";
       print_indent (indent + 1);
       printf "f =\n";
-      print_exp ~indent:(indent + 2) f;
+      print_exp ctx ~indent:(indent + 2) f;
       print_indent (indent + 1);
       printf "args = [\n";
-      List.iter (fun arg -> print_exp ~indent:(indent + 2) arg) args;
+      List.iter (fun arg -> print_exp ctx ~indent:(indent + 2) arg) args;
       print_indent (indent + 1);
       printf "]\n";
       print_indent indent;
       printf "}\n"
   | PreIncr operand ->
       printf "PreIncr(++prefix,\n";
-      print_exp ~indent:(indent + 1) operand;
+      print_exp ctx ~indent:(indent + 1) operand;
       print_indent indent;
       printf ")\n"
   | PreDecr operand ->
       printf "PreDecr(--prefix,\n";
-      print_exp ~indent:(indent + 1) operand;
+      print_exp ctx ~indent:(indent + 1) operand;
       print_indent indent;
       printf ")\n"
   | PostIncr operand ->
       printf "PostIncr(postfix++,\n";
-      print_exp ~indent:(indent + 1) operand;
+      print_exp ctx ~indent:(indent + 1) operand;
       print_indent indent;
       printf ")\n"
   | PostDecr operand ->
       printf "PostDecr(postfix--,\n";
-      print_exp ~indent:(indent + 1) operand;
+      print_exp ctx ~indent:(indent + 1) operand;
       print_indent indent;
       printf ")\n"
 
 (* ========== Statement Printing ========== *)
 
-and print_statement ?(indent = 0) stmt =
+and print_statement (ctx : Context.t) ?(indent = 0) stmt =
   print_indent indent;
   match stmt with
   | Return exp ->
       printf "Return(\n";
       (match exp with
-      | Some e -> print_exp ~indent:(indent + 1) e
+      | Some e -> print_exp ctx ~indent:(indent + 1) e
       | None ->
           print_indent (indent + 1);
           printf "None\n");
@@ -176,29 +176,29 @@ and print_statement ?(indent = 0) stmt =
       printf ")\n"
   | Expression exp ->
       printf "Expression(\n";
-      print_exp ~indent:(indent + 1) exp;
+      print_exp ctx ~indent:(indent + 1) exp;
       print_indent indent;
       printf ")\n"
   | If { condition; then_clause; else_clause } ->
       printf "If {\n";
       print_indent (indent + 1);
       printf "condition = \n";
-      print_exp ~indent:(indent + 2) condition;
+      print_exp ctx ~indent:(indent + 2) condition;
       print_indent (indent + 1);
       printf "then_clause = \n";
-      print_statement ~indent:(indent + 2) then_clause;
+      print_statement ctx ~indent:(indent + 2) then_clause;
       print_indent (indent + 1);
       printf "else_clause = ";
       (match else_clause with
       | Some else_stmt ->
           printf "\n";
-          print_statement ~indent:(indent + 2) else_stmt
+          print_statement ctx ~indent:(indent + 2) else_stmt
       | None -> printf "None\n");
       print_indent indent;
       printf "}\n"
   | Compound block ->
       printf "Compound(\n";
-      print_block ~indent:(indent + 1) block;
+      print_block ctx ~indent:(indent + 1) block;
       print_indent indent;
       printf ")\n"
   | Break label -> printf "Break(\"%s\")\n" label
@@ -209,10 +209,10 @@ and print_statement ?(indent = 0) stmt =
       printf "id = \"%s\";\n" id;
       print_indent (indent + 1);
       printf "condition = \n";
-      print_exp ~indent:(indent + 2) condition;
+      print_exp ctx ~indent:(indent + 2) condition;
       print_indent (indent + 1);
       printf "body = \n";
-      print_statement ~indent:(indent + 2) body;
+      print_statement ctx ~indent:(indent + 2) body;
       print_indent indent;
       printf "}\n"
   | DoWhile { body; condition; id } ->
@@ -221,10 +221,10 @@ and print_statement ?(indent = 0) stmt =
       printf "id = \"%s\";\n" id;
       print_indent (indent + 1);
       printf "body = \n";
-      print_statement ~indent:(indent + 2) body;
+      print_statement ctx ~indent:(indent + 2) body;
       print_indent (indent + 1);
       printf "condition = \n";
-      print_exp ~indent:(indent + 2) condition;
+      print_exp ctx ~indent:(indent + 2) condition;
       print_indent indent;
       printf "}\n"
   | For { init; condition; post; body; id } ->
@@ -242,7 +242,7 @@ and print_statement ?(indent = 0) stmt =
           (match init with
           | Some e ->
               printf "\n";
-              print_init ~indent:(indent + 3) e;
+              print_init ctx ~indent:(indent + 3) e;
               print_indent (indent + 2);
               printf "}"
           | None -> printf "None }");
@@ -251,42 +251,42 @@ and print_statement ?(indent = 0) stmt =
           match opt_exp with
           | Some e ->
               printf "\n";
-              print_exp ~indent:(indent + 2) e
+              print_exp ctx ~indent:(indent + 2) e
           | None -> printf "None\n"));
       print_indent (indent + 1);
       printf "condition = ";
       (match condition with
       | Some e ->
           printf "\n";
-          print_exp ~indent:(indent + 2) e
+          print_exp ctx ~indent:(indent + 2) e
       | None -> printf "None\n");
       print_indent (indent + 1);
       printf "post = ";
       (match post with
       | Some e ->
           printf "\n";
-          print_exp ~indent:(indent + 2) e
+          print_exp ctx ~indent:(indent + 2) e
       | None -> printf "None\n");
       print_indent (indent + 1);
       printf "body = \n";
-      print_statement ~indent:(indent + 2) body;
+      print_statement ctx ~indent:(indent + 2) body;
       print_indent indent;
       printf "}\n"
   | Label (name, s) ->
       printf "Label(\"%s\",\n" name;
-      print_statement ~indent:(indent + 1) s;
+      print_statement ctx ~indent:(indent + 1) s;
       print_indent indent;
       printf ")\n"
   | Goto name -> printf "Goto(\"%s\")\n" name
   | Case (e, s) ->
       printf "Case(\n";
-      print_exp ~indent:(indent + 1) e;
-      print_statement ~indent:(indent + 1) s;
+      print_exp ctx ~indent:(indent + 1) e;
+      print_statement ctx ~indent:(indent + 1) s;
       print_indent indent;
       printf ")\n"
   | Default s ->
       printf "Default(\n";
-      print_statement ~indent:(indent + 1) s;
+      print_statement ctx ~indent:(indent + 1) s;
       print_indent indent;
       printf ")\n"
   | Switch { condition; body; id; cases; default } ->
@@ -302,31 +302,31 @@ and print_statement ?(indent = 0) stmt =
         (match default with Some l -> sprintf "\"%s\"" l | None -> "None");
       print_indent (indent + 1);
       printf "condition = \n";
-      print_exp ~indent:(indent + 2) condition;
+      print_exp ctx ~indent:(indent + 2) condition;
       print_indent (indent + 1);
       printf "body = \n";
-      print_statement ~indent:(indent + 2) body;
+      print_statement ctx ~indent:(indent + 2) body;
       print_indent indent;
       printf "}\n"
   | Null -> printf "Null\n"
 
 (* ========== Declaration & Block Printing ========== *)
 
-and print_init ?(indent = 0) init =
+and print_init (ctx : Context.t) ?(indent = 0) init =
   print_indent indent;
   match init with
   | SingleInit e ->
       printf "SingleInit(\n";
-      print_exp ~indent:(indent + 1) e;
+      print_exp ctx ~indent:(indent + 1) e;
       print_indent indent;
       printf ")\n"
   | CompoundInit inits ->
       printf "CompoundInit([\n";
-      List.iter (fun i -> print_init ~indent:(indent + 1) i) inits;
+      List.iter (fun i -> print_init ctx ~indent:(indent + 1) i) inits;
       print_indent indent;
       printf "])\n"
 
-and print_declaration ?(indent = 0) decl =
+and print_declaration (ctx : Context.t) ?(indent = 0) decl =
   print_indent indent;
   match decl with
   | VarDecl { name; t; init; storage_class } ->
@@ -334,7 +334,7 @@ and print_declaration ?(indent = 0) decl =
       print_indent (indent + 1);
       printf "name = \"%s\";\n" name;
       print_indent (indent + 1);
-      printf "type = %s;\n" (Types.to_string t);
+      printf "type = %s;\n" (Types.to_string ctx.types t);
       print_indent (indent + 1);
       printf "storage_class = %s;\n" (string_of_storage_class storage_class);
       print_indent (indent + 1);
@@ -342,7 +342,7 @@ and print_declaration ?(indent = 0) decl =
       (match init with
       | Some e ->
           printf "\n";
-          print_init ~indent:(indent + 2) e
+          print_init ctx ~indent:(indent + 2) e
       | None -> printf "None\n");
       print_indent indent;
       printf "}\n"
@@ -351,21 +351,21 @@ and print_declaration ?(indent = 0) decl =
       print_indent (indent + 1);
       printf "name = \"%s\";\n" name;
       print_indent (indent + 1);
-      printf "return_type = %s;\n" (Types.to_string ret_type);
+      printf "return_type = %s;\n" (Types.to_string ctx.types ret_type);
       print_indent (indent + 1);
       printf "storage_class = %s;\n" (string_of_storage_class storage_class);
       print_indent (indent + 1);
       printf "params = [%s];\n"
         (String.concat "; "
            (List.map
-              (fun (p, t) -> sprintf "\"%s\": %s" p (Types.to_string t))
+              (fun (p, t) -> sprintf "\"%s\": %s" p (Types.to_string ctx.types t))
               params));
       print_indent (indent + 1);
       printf "body = ";
       (match body with
       | Some b ->
           printf "\n";
-          print_block ~indent:(indent + 2) b
+          print_block ctx ~indent:(indent + 2) b
       | None -> printf "None\n");
       print_indent indent;
       printf "}\n"
@@ -373,107 +373,107 @@ and print_declaration ?(indent = 0) decl =
       printf "StructDecl %s { %s }\n" tag
         (String.concat "; "
            (List.map
-              (fun (n, t) -> sprintf "%s: %s" n (Types.to_string t))
+              (fun (n, t) -> sprintf "%s: %s" n (Types.to_string ctx.types t))
               members))
   | TypedefDecl (name, t) ->
-      printf "TypedefDecl %s = %s\n" name (Types.to_string t)
+      printf "TypedefDecl %s = %s\n" name (Types.to_string ctx.types t)
   | EnumDecl tag ->
       printf "EnumDecl %s\n"
         (match tag with Some t -> t | None -> "<anonymous>")
 
-and print_block_item ?(indent = 0) item =
+and print_block_item (ctx : Context.t) ?(indent = 0) item =
   print_indent indent;
   match item with
   | S stmt ->
       printf "S(\n";
-      print_statement ~indent:(indent + 1) stmt;
+      print_statement ctx ~indent:(indent + 1) stmt;
       print_indent indent;
       printf ")\n"
   | D decl ->
       printf "D(\n";
-      print_declaration ~indent:(indent + 1) decl;
+      print_declaration ctx ~indent:(indent + 1) decl;
       print_indent indent;
       printf ")\n"
 
-and print_block ?(indent = 0) (Block items) =
+and print_block (ctx : Context.t) ?(indent = 0) (Block items) =
   print_indent indent;
   printf "Block([\n";
-  List.iter (fun item -> print_block_item ~indent:(indent + 1) item) items;
+  List.iter (fun item -> print_block_item ctx ~indent:(indent + 1) item) items;
   print_indent indent;
   printf "])\n"
 
 (* ========== Program Printing ========== *)
 
-let print_program prog =
+let print_program (ctx : Context.t) prog =
   match prog with
   | Program decls ->
       printf "Program([\n";
-      List.iter (fun d -> print_declaration ~indent:1 d) decls;
+      List.iter (fun d -> print_declaration ctx ~indent:1 d) decls;
       printf "])\n"
 
 (* ========== Inline Printing (for debugging) ========== *)
 
-let rec print_exp_inline exp =
+let rec print_exp_inline (ctx : Context.t) exp =
   match exp with
   | Constant (n, _) -> sprintf "%Ld" n
-  | Cast (t, e) -> sprintf "(%s)%s" (Types.to_string t) (print_exp_inline e)
+  | Cast (t, e) -> sprintf "(%s)%s" (Types.to_string ctx.types t) (print_exp_inline ctx e)
   | Var name -> name
-  | AddrOf e -> sprintf "(&%s)" (print_exp_inline e)
-  | Deref e -> sprintf "(*%s)" (print_exp_inline e)
+  | AddrOf e -> sprintf "(&%s)" (print_exp_inline ctx e)
+  | Deref e -> sprintf "(*%s)" (print_exp_inline ctx e)
   | StringLiteral s -> sprintf "%S" s
-  | Dot (e, member) -> sprintf "(%s.%s)" (print_exp_inline e) member
-  | SizeOfType t -> sprintf "sizeof(%s)" (Types.to_string t)
-  | SizeOfExp e -> sprintf "sizeof(%s)" (print_exp_inline e)
+  | Dot (e, member) -> sprintf "(%s.%s)" (print_exp_inline ctx e) member
+  | SizeOfType t -> sprintf "sizeof(%s)" (Types.to_string ctx.types t)
+  | SizeOfExp e -> sprintf "sizeof(%s)" (print_exp_inline ctx e)
   | Unary (op, e) ->
-      sprintf "(%s%s)" (print_unary_operator op) (print_exp_inline e)
+      sprintf "(%s%s)" (print_unary_operator op) (print_exp_inline ctx e)
   | Binary (op, l, r) ->
-      sprintf "(%s %s %s)" (print_exp_inline l) (print_binary_operator op)
-        (print_exp_inline r)
+      sprintf "(%s %s %s)" (print_exp_inline ctx l) (print_binary_operator op)
+        (print_exp_inline ctx r)
   | Assignment (l, r) ->
-      sprintf "(%s = %s)" (print_exp_inline l) (print_exp_inline r)
+      sprintf "(%s = %s)" (print_exp_inline ctx l) (print_exp_inline ctx r)
   | CompoundAssign (op, l, r) ->
-      sprintf "(%s %s %s)" (print_exp_inline l)
+      sprintf "(%s %s %s)" (print_exp_inline ctx l)
         (print_compound_operator op)
-        (print_exp_inline r)
+        (print_exp_inline ctx r)
   | Conditional { condition; then_result; else_result } ->
       sprintf "(%s ? %s : %s)"
-        (print_exp_inline condition)
-        (print_exp_inline then_result)
-        (print_exp_inline else_result)
+        (print_exp_inline ctx condition)
+        (print_exp_inline ctx then_result)
+        (print_exp_inline ctx else_result)
   | FunCall { f; args } ->
-      let args_str = String.concat ", " (List.map print_exp_inline args) in
-      sprintf "%s(%s)" (print_exp_inline f) args_str
-  | PreIncr e -> sprintf "(++%s)" (print_exp_inline e)
-  | PreDecr e -> sprintf "(--%s)" (print_exp_inline e)
-  | PostIncr e -> sprintf "(%s++)" (print_exp_inline e)
-  | PostDecr e -> sprintf "(%s--)" (print_exp_inline e)
+      let args_str = String.concat ", " (List.map (print_exp_inline ctx) args) in
+      sprintf "%s(%s)" (print_exp_inline ctx f) args_str
+  | PreIncr e -> sprintf "(++%s)" (print_exp_inline ctx e)
+  | PreDecr e -> sprintf "(--%s)" (print_exp_inline ctx e)
+  | PostIncr e -> sprintf "(%s++)" (print_exp_inline ctx e)
+  | PostDecr e -> sprintf "(%s--)" (print_exp_inline ctx e)
 
-let rec init_inline init =
+let rec init_inline (ctx : Context.t) init =
   match init with
-  | SingleInit e -> print_exp_inline e
+  | SingleInit e -> print_exp_inline ctx e
   | CompoundInit inits ->
-      sprintf "{%s}" (String.concat ", " (List.map init_inline inits))
+      sprintf "{%s}" (String.concat ", " (List.map (init_inline ctx) inits))
 
-let rec print_statement_inline stmt =
+let rec print_statement_inline (ctx : Context.t) stmt =
   match stmt with
   | Return e -> (
       match e with
-      | Some e -> sprintf "return %s;" (print_exp_inline e)
+      | Some e -> sprintf "return %s;" (print_exp_inline ctx e)
       | None -> "return;")
-  | Expression e -> sprintf "%s;" (print_exp_inline e)
+  | Expression e -> sprintf "%s;" (print_exp_inline ctx e)
   | If { condition; then_clause; else_clause } ->
-      let then_str = print_statement_inline then_clause in
+      let then_str = print_statement_inline ctx then_clause in
       let else_str =
         match else_clause with
-        | Some e -> sprintf " else %s" (print_statement_inline e)
+        | Some e -> sprintf " else %s" (print_statement_inline ctx e)
         | None -> ""
       in
-      sprintf "if (%s) %s%s" (print_exp_inline condition) then_str else_str
+      sprintf "if (%s) %s%s" (print_exp_inline ctx condition) then_str else_str
   | Compound (Block items) ->
       let items_str =
         List.map
           (function
-            | S s -> print_statement_inline s
+            | S s -> print_statement_inline ctx s
             | D decl -> (
                 match decl with
                 | VarDecl { name; init; storage_class; _ } -> (
@@ -481,7 +481,7 @@ let rec print_statement_inline stmt =
                     let sc_prefix = if sc_str = "" then "" else sc_str ^ " " in
                     match init with
                     | Some e ->
-                        sprintf "%s%s = %s;" sc_prefix name (init_inline e)
+                        sprintf "%s%s = %s;" sc_prefix name (init_inline ctx e)
                     | None -> sprintf "%s%s;" sc_prefix name)
                 | FunDecl _ -> "/* function declaration */"
                 | StructDecl _ -> "/* struct declaration */"
@@ -494,13 +494,13 @@ let rec print_statement_inline stmt =
   | Continue lbl -> sprintf "continue %s;" lbl
   | While { condition; body; id } ->
       sprintf "while (%s) %s /* id=%s */"
-        (print_exp_inline condition)
-        (print_statement_inline body)
+        (print_exp_inline ctx condition)
+        (print_statement_inline ctx body)
         id
   | DoWhile { body; condition; id } ->
       sprintf "do %s while (%s); /* id=%s */"
-        (print_statement_inline body)
-        (print_exp_inline condition)
+        (print_statement_inline ctx body)
+        (print_exp_inline ctx condition)
         id
   | For { init; condition; post; body; id } ->
       let init_str =
@@ -509,26 +509,26 @@ let rec print_statement_inline stmt =
             let sc_str = string_of_storage_class storage_class in
             let sc_prefix = if sc_str = "" then "" else sc_str ^ " " in
             match init with
-            | Some e -> sprintf "%s%s = %s" sc_prefix name (init_inline e)
+            | Some e -> sprintf "%s%s = %s" sc_prefix name (init_inline ctx e)
             | None -> sprintf "%s%s" sc_prefix name)
-        | InitExp (Some e) -> print_exp_inline e
+        | InitExp (Some e) -> print_exp_inline ctx e
         | InitExp None -> ""
       in
       let cond_str =
-        match condition with Some e -> print_exp_inline e | None -> ""
+        match condition with Some e -> print_exp_inline ctx e | None -> ""
       in
       let post_str =
-        match post with Some e -> print_exp_inline e | None -> ""
+        match post with Some e -> print_exp_inline ctx e | None -> ""
       in
       sprintf "for (%s; %s; %s) %s /* id=%s */" init_str cond_str post_str
-        (print_statement_inline body)
+        (print_statement_inline ctx body)
         id
-  | Label (name, s) -> sprintf "%s: %s" name (print_statement_inline s)
+  | Label (name, s) -> sprintf "%s: %s" name (print_statement_inline ctx s)
   | Goto name -> sprintf "goto %s;" name
   | Case (e, s) ->
-      sprintf "case %s: %s" (print_exp_inline e) (print_statement_inline s)
-  | Default s -> sprintf "default: %s" (print_statement_inline s)
+      sprintf "case %s: %s" (print_exp_inline ctx e) (print_statement_inline ctx s)
+  | Default s -> sprintf "default: %s" (print_statement_inline ctx s)
   | Switch { condition; body; _ } ->
-      sprintf "switch (%s) %s" (print_exp_inline condition)
-        (print_statement_inline body)
+      sprintf "switch (%s) %s" (print_exp_inline ctx condition)
+        (print_statement_inline ctx body)
   | Null -> ";"

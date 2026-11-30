@@ -6,7 +6,7 @@ open Ast
    [continue] the id of the nearest enclosing loop (switches do not capture
    continue). *)
 
-let rec label_statement ~break ~continue = function
+let rec label_statement (ctx : Context.t) ~break ~continue = function
   | Break _ -> (
       match break with
       | None -> failwith "Break outside of loop or switch"
@@ -21,7 +21,7 @@ let rec label_statement ~break ~continue = function
         {
           while_loop with
           body =
-            label_statement ~break:(Some new_id) ~continue:(Some new_id)
+            label_statement ctx ~break:(Some new_id) ~continue:(Some new_id)
               while_loop.body;
           id = new_id;
         }
@@ -31,7 +31,7 @@ let rec label_statement ~break ~continue = function
         {
           do_loop with
           body =
-            label_statement ~break:(Some new_id) ~continue:(Some new_id)
+            label_statement ctx ~break:(Some new_id) ~continue:(Some new_id)
               do_loop.body;
           id = new_id;
         }
@@ -41,32 +41,32 @@ let rec label_statement ~break ~continue = function
         {
           for_loop with
           body =
-            label_statement ~break:(Some new_id) ~continue:(Some new_id)
+            label_statement ctx ~break:(Some new_id) ~continue:(Some new_id)
               for_loop.body;
           id = new_id;
         }
   | Switch sw ->
       let new_id = Unique_ids.make_label "switch" in
-      let cases, default, body = collect_cases sw.body in
+      let cases, default, body = collect_cases ctx sw.body in
       Switch
         {
           sw with
-          body = label_statement ~break:(Some new_id) ~continue body;
+          body = label_statement ctx ~break:(Some new_id) ~continue body;
           id = new_id;
           cases;
           default;
         }
-  | Compound block -> Compound (label_block ~break ~continue block)
+  | Compound block -> Compound (label_block ctx ~break ~continue block)
   | If if_statement ->
       If
         {
           if_statement with
-          then_clause = label_statement ~break ~continue if_statement.then_clause;
+          then_clause = label_statement ctx ~break ~continue if_statement.then_clause;
           else_clause =
-            Option.map (label_statement ~break ~continue)
+            Option.map (label_statement ctx ~break ~continue)
               if_statement.else_clause;
         }
-  | Label (name, s) -> Label (name, label_statement ~break ~continue s)
+  | Label (name, s) -> Label (name, label_statement ctx ~break ~continue s)
   | Case _ -> failwith "Case label not within a switch statement"
   | Default _ -> failwith "Default label not within a switch statement"
   | (Null | Return _ | Expression _ | Goto _) as s -> s
@@ -74,7 +74,7 @@ let rec label_statement ~break ~continue = function
 (* Rewrite Case/Default nodes inside a switch body to Label nodes, collecting
    (value, label) pairs and the default target. Stops at nested switches,
    which own their own cases. *)
-and collect_cases body =
+and collect_cases ctx body =
   let cases = ref [] in
   let default = ref None in
   let seen_values = Hashtbl.create 8 in
@@ -82,7 +82,7 @@ and collect_cases body =
     match stmt with
     | Case (e, s) ->
         let v =
-          match Const_eval.eval e with
+          match Const_eval.eval ctx.types e with
           | Some (v, _) -> v
           | None -> failwith "Case label does not reduce to an integer constant"
         in
@@ -116,20 +116,21 @@ and collect_cases body =
   let body' = go body in
   (List.rev !cases, !default, body')
 
-and label_block_item ~break ~continue = function
-  | S s -> S (label_statement ~break ~continue s)
+and label_block_item ctx ~break ~continue = function
+  | S s -> S (label_statement ctx ~break ~continue s)
   | decl -> decl
 
-and label_block ~break ~continue (Block blk) =
-  Block (List.map (label_block_item ~break ~continue) blk)
+and label_block ctx ~break ~continue (Block blk) =
+  Block (List.map (label_block_item ctx ~break ~continue) blk)
 
-let label_decl = function
+let label_decl ctx = function
   | FunDecl fn ->
       FunDecl
         {
           fn with
-          body = Option.map (label_block ~break:None ~continue:None) fn.body;
+          body = Option.map (label_block ctx ~break:None ~continue:None) fn.body;
         }
   | var_decl -> var_decl
 
-let label_loops (Program decls) = Program (List.map label_decl decls)
+let label_loops (ctx : Context.t) (Program decls) =
+  Program (List.map (label_decl ctx) decls)

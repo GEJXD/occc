@@ -1,19 +1,12 @@
-(* Per-compilation context: a single place that owns the lifecycle of all the
-   mutable state a compilation touches (symbol table, type/tag tables, the
-   temporary-name counter, and the type checker's return-type context).
+(* Per-compilation context: an explicit value owning all the mutable state a
+   compilation touches (layout tables and symbol tables). There is no global
+   state; the driver creates a fresh context per translation unit and threads it
+   through every pass, so compilations are isolated and reentrant. *)
 
-   The state itself still lives in the individual passes; this module centralizes
-   resetting it so callers cannot forget a piece, and provides [with_fresh] to run
-   a computation in an isolated, clean compilation state. *)
+type t = { types : Types.tables; symbols : Symbols.tables }
 
-let reset () =
-  Symbols.reset ();
-  Types.reset_structs ();
-  Unique_ids.reset ()
-
-(* Run [f] starting from a clean compilation state, and leave a clean state
-   behind afterwards. Useful for tests and for embedding one compilation inside
-   another without leaking symbols/types/names between them. *)
-let with_fresh f =
-  reset ();
-  Fun.protect ~finally:reset f
+(* A fresh context. Also resets the temporary-name counter so each translation
+   unit numbers its temporaries from zero. *)
+let create () =
+  Unique_ids.reset ();
+  { types = Types.new_tables (); symbols = Symbols.new_tables () }
