@@ -153,18 +153,34 @@ let rec fixup_instruction instr =
 
 let fixup_tl = function
   | Function { name; global; instructions } ->
-      let fixed = List.concat_map fixup_instruction instructions in
-      let n_callee = List.length (used_callee_saved fixed) in
+      Function
+        {
+          name;
+          global;
+          instructions = List.concat_map fixup_instruction instructions;
+        }
+  | static_var -> static_var
+
+let fixup_program (Program top_levels) =
+  Program (List.map fixup_tl top_levels)
+
+(* Frame layout runs after every instruction rewrite (including peephole): the
+   callee-saved set that sizes and aligns the frame must match the set the
+   emitter actually saves. Peephole can drop the last use of a callee-saved
+   register, so computing the frame earlier could misalign rsp at call sites. *)
+let layout_frame_tl = function
+  | Function { name; global; instructions } ->
+      let n_callee = List.length (used_callee_saved instructions) in
       (* The prologue saves callee-saved registers at rbp-8 .. rbp-8n. Local
          stack slots (negative offsets) must live BELOW that save area, so
-         shift them down by 8n to avoid overlapping the saved registers.
-         Positive offsets are incoming stack arguments and stay put. *)
+         shift them down by 8n. Positive offsets are incoming stack arguments
+         and stay put. *)
       let shift = 8 * n_callee in
       let shift_operand = function
         | Stack i when i < 0 -> Stack (i - shift)
         | other -> other
       in
-      let shifted = List.map (map_operands shift_operand) fixed in
+      let shifted = List.map (map_operands shift_operand) instructions in
       let stack_bytes = -Symbols.get_bytes_required name in
       let frame = Rounding.round_away_from_zero 16 stack_bytes in
       (* an odd number of callee-saved pushes misaligns rsp by 8; compensate
@@ -174,6 +190,5 @@ let fixup_tl = function
       Function { name; global; instructions = prologue @ shifted }
   | static_var -> static_var
 
-let fixup_program (Program top_levels) =
-  let fixed_functions = List.map fixup_tl top_levels in
-  Program fixed_functions
+let layout_frame_program (Program top_levels) =
+  Program (List.map layout_frame_tl top_levels)

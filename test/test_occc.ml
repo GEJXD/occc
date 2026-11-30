@@ -1366,6 +1366,16 @@ skip:
       "int putchar(int);\n\
        int (*gp)(int) = &putchar;\n\
        int main(void) { int (*p)(int) = &putchar; p(65); gp(66); putchar(10); return 0; }\n" );
+    ( "frame_align",
+      "int leaf(int x) { return x + 1; }\n\
+       int sink(int a, int b, int c, int d, int e, int f, int g, int h) { return a+b+c+d+e+f+g+h; }\n\
+       int mid(int n) {\n\
+       int a=n+1; int b=n+2; int c=n+3; int d=n+4; int e=n+5; int f=n+6; int g=n+7; int h=n+8;\n\
+       int *p = &a; *p += leaf(n);\n\
+       int s = sink(a,b,c,d,e,f,g,h);\n\
+       return s + leaf(*p) + b+c+d+e+f+g+h;\n\
+       }\n\
+       int main(void) { return mid(10) == 255 ? 0 : 1; }\n" );
   ]
 
 (* Helper declarations/definitions injected for specific programs. *)
