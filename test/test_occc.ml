@@ -1301,6 +1301,53 @@ skip:
     nl();
     return 0;
 |} );
+    ( "tag_scope",
+      "struct S { int x; };\n\
+       int outer(void) { struct S a = {7}; { struct S { long y; } b = {2}; a.x += (int)b.y; } return a.x + (int)sizeof(struct S); }\n\
+       int inner_fwd(void) { struct S; struct S *p; struct S { long y; } q; q.y = 5; p = &q; return (int)sizeof(*p) + (int)p->y; }\n\
+       int enum_shadow(void) { enum E { A = 1 }; int v = A; { enum E { A = 9 }; v += A; } return v + A; }\n\
+       int main(void) { return outer() == 13 && inner_fwd() == 13 && enum_shadow() == 11 ? 0 : 1; }\n" );
+    ( "sizeof_const",
+      "int gx;\n\
+       int ga[sizeof gx];\n\
+       enum { N = sizeof gx };\n\
+       int ea[N];\n\
+       int ia[] = {1,2,3};\n\
+       int ib[sizeof ia];\n\
+       char gs[] = \"hi\";\n\
+       char gc[sizeof gs];\n\
+       int sb[(1 || (1/0))];\n\
+       int sc[(0 && (1/0)) + 1];\n\
+       int main(void) {\n\
+       int lx = 0;\n\
+       int la[sizeof lx];\n\
+       int v = 4;\n\
+       int r;\n\
+       switch (v) { case sizeof lx: r = 1; break; default: r = 0; }\n\
+       return (int)sizeof ga == 16 && (int)sizeof ea == 16 && (int)sizeof ib == 48 && (int)sizeof gc == 3 && (int)sizeof la == 4 && (int)sizeof sb == 4 && (int)sizeof sc == 4 && r == 1 ? 0 : 1;\n\
+       }\n" );
+    ( "self_init",
+      "int g = sizeof g;\n\
+       int arr[3] = {sizeof arr, 1, 2};\n\
+       int main(void) {\n\
+       int x = sizeof x;\n\
+       static int sx = sizeof sx;\n\
+       int a[2] = {sizeof a, 0};\n\
+       return g == 4 && arr[0] == 12 && x == 4 && sx == 4 && a[0] == 8 ? 0 : 1;\n\
+       }\n" );
+    ( "extern_array",
+      "extern int ea[];\n\
+       int ea[3] = {1,2,3};\n\
+       int eb[2] = {4,5};\n\
+       extern int eb[];\n\
+       int main(void) { extern int ea[]; return ea[2] == 3 && eb[1] == 5 ? 0 : 1; }\n" );
+    ( "str_exact",
+      "char s[3] = \"abc\";\n\
+       char t[2] = \"xy\";\n\
+       int main(void) { char u[1] = \"z\"; return s[0] == 97 && s[2] == 99 && t[1] == 121 && u[0] == 122 ? 0 : 1; }\n" );
+    ( "for_scope",
+      "typedef int T;\n\
+       int main(void) { int r = 0; for (int T = 0; T < 3; T++) { r += T; } T x = 4; return r == 3 && x == 4 ? 0 : 1; }\n" );
   ]
 
 (* Helper declarations/definitions injected for specific programs. *)
@@ -1540,7 +1587,11 @@ let test_const_eval _ =
   assert_equal (Some (2L, Types.ULong)) (e "sizeof(short)");
   assert_equal (Some (8L, Types.ULong)) (e "sizeof(long)");
   assert_equal (Some (8L, Types.ULong)) (e "sizeof(int*)");
-  assert_equal (Some (4L, Types.ULong)) (e "sizeof(2 + 3)")
+  assert_equal (Some (4L, Types.ULong)) (e "sizeof(2 + 3)");
+  assert_equal (Some (0L, Types.Int)) (e "0 && (1 / 0)");
+  assert_equal (Some (1L, Types.Int)) (e "1 || (1 / 0)");
+  assert_equal (Some (1L, Types.Int)) (e "1 || (1 << 99)");
+  assert_equal None (e "1 && (1 / 0)")
 
 let test_fold _ =
   let open Tacky in
@@ -1729,7 +1780,48 @@ let test_type_errors _ =
     with Failure _ -> true);
   assert_bool "sizeof function" (
     try validate "int f(void); int main(void){ return sizeof(f); }"; false
-    with Failure _ -> true)
+    with Failure _ -> true);
+  (* incomplete types must be diagnosed, not crash *)
+  assert_bool "sizeof incomplete array type" (
+    try validate "int main(void){ return (int)sizeof(int[]); }"; false
+    with Failure _ -> true);
+  assert_bool "sizeof forward struct" (
+    try validate "struct S; int main(void){ return (int)sizeof(struct S); }"; false
+    with Failure _ -> true);
+  assert_bool "incomplete struct variable" (
+    try validate "struct S; struct S x; int main(void){ return 0; }"; false
+    with Failure _ -> true);
+  assert_bool "incomplete local struct" (
+    try validate "struct S; int main(void){ struct S x; return 0; }"; false
+    with Failure _ -> true);
+  assert_bool "incomplete struct parameter" (
+    try validate "struct S; int f(struct S p); int main(void){ return 0; }"; false
+    with Failure _ -> true);
+  assert_bool "incomplete struct return" (
+    try validate "struct S; struct S f(void); int main(void){ return 0; }"; false
+    with Failure _ -> true);
+  assert_bool "switch on struct" (
+    try validate "struct S { int x; }; int main(void){ struct S s = {1}; switch (s) { } return 0; }"; false
+    with Failure _ -> true);
+  assert_bool "struct conditional condition" (
+    try validate "struct S { int x; }; int main(void){ struct S s = {1}; return s ? 1 : 2; }"; false
+    with Failure _ -> true);
+  assert_bool "pointer arithmetic on incomplete struct" (
+    try validate "struct S; int main(void){ struct S *p; p = p + 1; return 0; }"; false
+    with Failure _ -> true);
+  (* tag namespace rules *)
+  assert_bool "struct redefinition" (
+    parse_err "struct S { int x; }; struct S { long y; }; int main(void){ return 0; }");
+  assert_bool "enum redefinition" (
+    parse_err "enum E { A }; enum E { B }; int main(void){ return 0; }");
+  assert_bool "duplicate struct member" (
+    parse_err "struct S { int x; int x; }; int main(void){ return 0; }");
+  assert_bool "flexible array member rejected" (
+    parse_err "struct S { int n; int a[]; }; int main(void){ return 0; }");
+  assert_bool "struct enum tag clash" (
+    parse_err "struct S { int x; }; enum S { A }; int main(void){ return 0; }");
+  assert_bool "recursive struct by value" (
+    parse_err "struct S { struct S x; }; int main(void){ return 0; }")
 
 (* ---------- suite ---------- *)
 
