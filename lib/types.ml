@@ -51,7 +51,6 @@ let tag_display key =
    specifier can be validated. Keys are the parser's unique internal tags. *)
 let enum_table : (string, unit) Hashtbl.t = Hashtbl.create 8
 let define_enum tag = Hashtbl.replace enum_table tag ()
-let enum_defined tag = Hashtbl.mem enum_table tag
 
 let reset_structs () =
   Hashtbl.reset struct_table;
