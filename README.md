@@ -9,7 +9,8 @@ This project is for learning compiler, it is not intended for compiling real C p
 ### Type system
 
 The integer family: `char`, `signed char`, `unsigned char`, `short`,
-`unsigned short`, `int`, `unsigned int`, `long`, `unsigned long`, plus the
+`unsigned short`, `int`, `unsigned int`, `long`, `unsigned long`, `long long`,
+`unsigned long long`, plus the
 `signed`/`unsigned`/`long`/`short` specifier combinations (`signed int`,
 `long int`, `unsigned short int`, ...). Plain `char` is signed on this
 target. Function parameters can also be `void`.
@@ -23,7 +24,8 @@ supported; the built-in names above replace it.
 Integer promotions (`char`- and `short`-sized operands become `int`) and the
 usual arithmetic conversions are applied to operators; assignments, returns,
 arguments and conditional branches convert implicitly, and explicit casts
-`(unsigned long)x` are supported. `long long` is not supported.
+`(unsigned long)x` are supported. `long long` is 64-bit on this target (the same
+width as `long`); `LL`/`ULL` integer suffixes are accepted.
 
 Pointers: any object type can be pointed at (`int *`, `char **`, `void *`,
 ...), with address-of `&`, dereference `*`, null pointer constant `0`,
@@ -108,7 +110,7 @@ support file scope declarations and multi-file compilation.
 
 ### unsupported features
 
-Floating-Points, Dynamic Memory Allocation, `long long`, `union`, variable-length arrays, anonymous structs/unions, flexible array members, etc.
+Floating-Points, Dynamic Memory Allocation, `union`, variable-length arrays, anonymous structs/unions, flexible array members, etc.
 
 ### Literals
 

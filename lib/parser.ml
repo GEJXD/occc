@@ -313,7 +313,7 @@ module Private = struct
 
   (* Map a list of type specifiers to a type. A struct/enum/typedef specifier
      stands alone. Otherwise reject repeated keywords and invalid combinations
-     (long long, signed unsigned, char int, ...). Fixed-width names are complete
+     (signed unsigned, char int, ...). Fixed-width names are complete
      types. *)
   let type_of_specifiers type_specs =
     match type_specs with
@@ -341,7 +341,7 @@ module Private = struct
         and n_signed = count T.KWSigned
         and n_char = count T.KWChar in
         if
-          toks = [] || n_int > 1 || n_long > 1 || n_short > 1 || n_unsigned > 1
+          toks = [] || n_int > 1 || n_long > 2 || n_short > 1 || n_unsigned > 1
           || n_signed > 1 || n_char > 1
           || (n_unsigned > 0 && n_signed > 0)
           || (n_char > 0 && (n_int > 0 || n_long > 0 || n_short > 0))
@@ -356,6 +356,8 @@ module Private = struct
         | 0, 0, 0, 1 -> Types.UInt
         | 0, 1, 0, 0 -> Types.Long
         | 0, 1, 0, 1 -> Types.ULong
+        | 0, 2, 0, 0 -> Types.LLong
+        | 0, 2, 0, 1 -> Types.ULLong
         | _ -> raise (ParserError "Invalid type specifier"))
 
   let parse_type_and_storage_class specifier_list =

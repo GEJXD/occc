@@ -12,6 +12,8 @@ type t =
   | UInt
   | Long
   | ULong
+  | LLong
+  | ULLong
   | Pointer of t
   | Array of t * int (* element type, element count *)
   | Structure of string (* struct tag; layout lives in [tables.structs] *)
@@ -75,7 +77,8 @@ let get_struct tbl tag =
 (* A type is complete when every object it contains has a known size. Pointers
    are always complete, even when their pointee is not. *)
 let rec is_complete tbl = function
-  | Char | SChar | UChar | Short | UShort | Int | UInt | Long | ULong
+  | Char | SChar | UChar | Short | UShort | Int | UInt | Long | ULong | LLong
+  | ULLong
   | Pointer _ ->
       true
   | Array (elem, n) -> n >= 0 && is_complete tbl elem
@@ -86,7 +89,7 @@ let rec size tbl = function
   | Char | SChar | UChar -> 1
   | Short | UShort -> 2
   | Int | UInt -> 4
-  | Long | ULong | Pointer _ -> 8
+  | Long | ULong | LLong | ULLong | Pointer _ -> 8
   | Array (elem, n) ->
       if n < 0 then raise (Incomplete_type "array has unknown size")
       else size tbl elem * n
@@ -100,14 +103,14 @@ let rec alignment tbl = function
   | Char | SChar | UChar -> 1
   | Short | UShort -> 2
   | Int | UInt -> 4
-  | Long | ULong | Pointer _ -> 8
+  | Long | ULong | LLong | ULLong | Pointer _ -> 8
   | Array (elem, _) -> alignment tbl elem
   | Structure tag -> (get_struct tbl tag).struct_align
   | Void | FunType _ -> failwith "Internal error: type has no alignment"
 
 let is_signed = function
-  | Char | SChar | Short | Int | Long -> true
-  | UChar | UShort | UInt | ULong | Pointer _ -> false
+  | Char | SChar | Short | Int | Long | LLong -> true
+  | UChar | UShort | UInt | ULong | ULLong | Pointer _ -> false
   | Array _ | Structure _ ->
       failwith "Internal error: aggregate has no signedness"
   | Void -> failwith "Internal error: void has no signedness"
@@ -121,7 +124,8 @@ let is_aggregate = function Array _ | Structure _ -> true | _ -> false
 let is_funtype = function FunType _ -> true | _ -> false
 
 let is_integer = function
-  | Char | SChar | UChar | Short | UShort | Int | UInt | Long | ULong -> true
+  | Char | SChar | UChar | Short | UShort | Int | UInt | Long | ULong | LLong
+  | ULLong -> true
   | Pointer _ | Array _ | Structure _ | Void | FunType _ -> false
 
 (* Integer promotions: every type narrower than int becomes int (all its
@@ -151,7 +155,7 @@ let normalize t v =
   | UShort -> logand v 0xFFFFL
   | Int -> of_int32 (to_int32 v)
   | UInt -> logand v 0xFFFFFFFFL
-  | Long | ULong | Pointer _ -> v
+  | Long | ULong | LLong | ULLong | Pointer _ -> v
   | Array _ | Structure _ ->
       failwith "Internal error: cannot normalize an aggregate"
   | Void -> failwith "Internal error: cannot normalize void"
@@ -167,6 +171,8 @@ let rec to_string tbl = function
   | UInt -> "unsigned int"
   | Long -> "long"
   | ULong -> "unsigned long"
+  | LLong -> "long long"
+  | ULLong -> "unsigned long long"
   | Pointer t -> to_string tbl t ^ "*"
   | Array (elem, n) -> to_string tbl elem ^ "[" ^ string_of_int n ^ "]"
   | Structure tag -> "struct " ^ tag_display tbl tag

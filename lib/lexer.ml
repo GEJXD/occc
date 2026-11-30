@@ -64,19 +64,23 @@ let fits_type t v =
   match t with
   | Types.Int -> compare v (of_int32 Int32.min_int) >= 0 && compare v (of_int32 Int32.max_int) <= 0
   | Types.UInt -> compare v 0L >= 0 && compare v 0xFFFFFFFFL <= 0
-  | Types.Long -> compare v 0L >= 0
-  | Types.ULong -> true
+  | Types.Long | Types.LLong -> compare v 0L >= 0
+  | Types.ULong | Types.ULLong -> true
   | _ -> failwith "Internal error: not an integer constant type"
 
-let constant_type ~base ~has_u ~has_l v =
+let constant_type ~base ~has_u ~n_l v =
   let candidates =
-    match (has_u, has_l, base) with
-    | false, false, 10 -> Types.[ Int; Long ]
-    | false, false, _ -> Types.[ Int; UInt; Long; ULong ]
-    | true, false, _ -> Types.[ UInt; ULong ]
-    | false, true, 10 -> Types.[ Long ]
-    | false, true, _ -> Types.[ Long; ULong ]
-    | true, true, _ -> Types.[ ULong ]
+    match (has_u, n_l, base) with
+    | false, 0, 10 -> Types.[ Int; Long; LLong ]
+    | false, 0, _ -> Types.[ Int; UInt; Long; ULong; LLong; ULLong ]
+    | true, 0, _ -> Types.[ UInt; ULong; ULLong ]
+    | false, 1, 10 -> Types.[ Long; LLong ]
+    | false, 1, _ -> Types.[ Long; ULong; LLong; ULLong ]
+    | true, 1, _ -> Types.[ ULong; ULLong ]
+    | false, 2, 10 -> Types.[ LLong ]
+    | false, 2, _ -> Types.[ LLong; ULLong ]
+    | true, 2, _ -> Types.[ ULLong ]
+    | _ -> []
   in
   List.find_opt (fun t -> fits_type t v) candidates
 
@@ -217,22 +221,22 @@ let lexer ?(file = "<input>") (input : string) : Tokens.located list =
     if !i = dstart then error "invalid integer constant";
     if !base = 8 && (cur () = '8' || cur () = '9') then
       error "invalid octal digit in integer constant";
-    let has_u = ref false and has_l = ref false in
+    let has_u = ref false and n_l = ref 0 in
     let suffix_done = ref false in
     while not !suffix_done do
       match cur () with
       | ('u' | 'U') when not !has_u ->
           has_u := true;
           advance ()
-      | ('l' | 'L') when not !has_l ->
-          has_l := true;
+      | ('l' | 'L') when !n_l < 2 ->
+          incr n_l;
           advance ()
-      | 'l' | 'L' -> error "long long constants are not supported"
+      | 'l' | 'L' -> error "too many 'long' suffixes on integer constant"
       | _ -> suffix_done := true
     done;
     if is_ident_char (cur ()) then
       error "invalid suffix on integer constant";
-    match constant_type ~base:!base ~has_u:!has_u ~has_l:!has_l !acc with
+    match constant_type ~base:!base ~has_u:!has_u ~n_l:!n_l !acc with
     | Some t -> Tokens.Constant (Types.normalize t !acc, t)
     | None -> error "integer constant too large for its type"
   in

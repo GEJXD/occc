@@ -1407,6 +1407,25 @@ skip:
        int arr[2] = { (1, 2), (3, 4) };\n\
        return sum + a + b + c + arr[0] + arr[1] == 80 ? 0 : 1;\n\
        }\n" );
+    ( "long_long",
+      "int putchar(int);\n\
+       long long ga = 5000000000LL;\n\
+       unsigned long long gb = 18446744073709551615ULL;\n\
+       int main(void) {\n\
+       long long a = ga * 3LL;\n\
+       long long c = a / 7LL;\n\
+       long long d = a % 7LL;\n\
+       unsigned long long e = gb / 2ULL;\n\
+       long long f = (long long)e;\n\
+       long long g = -9223372036854775807LL - 1LL;\n\
+       int ok = (a == 15000000000LL) && (c * 7LL + d == a)\n\
+       && (f == 9223372036854775807LL) && (g < 0LL)\n\
+       && (gb == 18446744073709551615ULL);\n\
+       long long h = 1LL << 40;\n\
+       unsigned long long i = 1ULL << 63;\n\
+       ok = ok && (h == 1099511627776LL) && (i == 9223372036854775808ULL);\n\
+       return ok ? 0 : 1;\n\
+       }\n" );
   ]
 
 (* Helper declarations/definitions injected for specific programs. *)
@@ -1602,7 +1621,9 @@ let test_lexer_types _ =
     try ignore (Lexer.lexer s); false with Lexer.LexError _ -> true
   in
   assert_bool "decimal beyond long" (lex_err "9223372036854775808");
-  assert_bool "long long suffix" (lex_err "1LL");
+  assert_equal (1L, Types.LLong) (c "1LL");
+  assert_equal (1L, Types.ULLong) (c "1ULL");
+  assert_bool "triple long suffix" (lex_err "1LLL");
   assert_bool "beyond 64 bits" (lex_err "0x1FFFFFFFFFFFFFFFF");
   assert_bool "empty char" (lex_err "''");
   assert_bool "multi char" (lex_err "'ab'");
@@ -1886,7 +1907,7 @@ let test_type_errors _ =
     try ignore (Parser.parser (Context.create ()) (Lexer.lexer src)); false
     with Parser.ParserError _ -> true
   in
-  assert_bool "long long" (parse_err "long long x;");
+  assert_bool "long long long" (parse_err "long long long x;");
   assert_bool "signed unsigned" (parse_err "unsigned signed int x;");
   assert_bool "char int" (parse_err "char int x;");
   assert_bool "double int" (parse_err "int int x;");

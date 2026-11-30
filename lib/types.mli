@@ -12,6 +12,8 @@ type t =
   | UInt
   | Long
   | ULong
+  | LLong
+  | ULLong
   | Pointer of t
   | Array of t * int (* element type, element count; -1 = unknown *)
   | Structure of string (* internal tag key; layout via [get_struct] *)
