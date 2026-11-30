@@ -163,8 +163,7 @@ let emit_instruction chan used = function
         (show_operand Quadword src) (show_operand Quadword dst)
   | LeaIndexed (base, index, scale, dst) ->
       Printf.fprintf chan "\tleaq (%s,%s,%d), %s\n"
-        (show_reg Quadword (match base with Reg r -> r | _ -> failwith "Internal error: lea base"))
-        (show_reg Quadword (match index with Reg r -> r | _ -> failwith "Internal error: lea index"))
+        (show_operand Quadword base) (show_operand Quadword index)
         scale (show_operand Quadword dst)
   | Unary (op, size, dst) ->
       Printf.fprintf chan "\t%s %s\n"
@@ -205,8 +204,15 @@ let emit_instruction chan used = function
   | UMulHigh (size, operand) ->
       Printf.fprintf chan "\tmul%s %s\n" (size_suffix size)
         (show_operand size operand)
-  | SignExtend _ | ZeroExtend _ ->
-      failwith "Internal error: conversions must be lowered by fixup"
+  | SignExtend { src_size; dst_size; src; dst } ->
+      (* only reached by the pre-fixup debug dump; fixup lowers these *)
+      Printf.fprintf chan "\t%s %s, %s\n"
+        (show_movsx src_size dst_size)
+        (show_operand src_size src) (show_operand dst_size dst)
+  | ZeroExtend { src_size; dst_size; src; dst } ->
+      Printf.fprintf chan "\t%s %s, %s\n"
+        (show_movzx src_size dst_size)
+        (show_operand src_size src) (show_operand dst_size dst)
   | Movsx (ss, ds, src, dst) ->
       Printf.fprintf chan "\t%s %s, %s\n" (show_movsx ss ds)
         (show_operand ss src) (show_operand ds dst)
