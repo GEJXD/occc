@@ -180,53 +180,478 @@ Lexing and parsing errors report `file:line:column` against the original source
 identifier/label.
 
 
-### Example source 
+### Example source
+
+The following single-file tour exercises every feature listed above:
 
 ```C
-int putchar(int c);
-int print_int(int x);
-int print_int_negative(int x);
+/* occc feature tour: every supported feature appears at least once.
+ *
+ *   occc -O1 example.c -o example && ./example
+ *   occc example.c -o example            # same result at -O0
+ *
+ * occc preprocesses with `gcc -E` but has no header support: libc functions
+ * are declared by hand, and the fixed-width integer names are built in.
+ * Multiple translation units are supported (`occc example.c extra.c`). */
 
-int lots_of_args(int a, int b, int c, int d, int e, int f, int g, int h, int i, int j, int k, int l, int m, int n, int o) {
-    return l + o;
+extern int putchar(int c);
+
+/* ---- typedefs, structs, enums ---- */
+
+typedef int myint;
+typedef int *intptr;
+typedef int (*binop)(int, int);
+
+typedef struct Point { int x; int y; } Point;        /* tag + typedef */
+typedef struct Big { long a; long b; long c; } Big;  /* 24 bytes: sret return */
+
+struct Named { Point origin; char label[8]; };       /* nested struct + array member */
+struct Slot { binop op; int tag; };                  /* function-pointer member */
+
+enum Color { RED, GREEN = 5, BLUE };                 /* named enum, explicit value */
+enum { N_ELEMS = 4 };                                /* anonymous enum */
+
+/* ---- prototypes ---- */
+
+int add(int a, int b);
+int sub(int a, int b);
+int many_args(int a, int b, int c, int d, int e, int f, int g, int h);
+long integer_family(void);
+int promotion_demo(void);
+int pointer_demo(void);
+int array_demo(void);
+int sum_array(int *a, int n);
+int sum_row(int (*row)[3]);
+int string_demo(void);
+Point make_point(int x, int y);
+int point_sum(Point p);
+Big make_big(long x);
+long big_sum(Big b);
+Big shift_big(Big b);
+void clear_point(Point *p);
+int struct_demo(void);
+int color_name(enum Color c);
+int enum_demo(void);
+int typedef_demo(void);
+binop pick(int which);
+int apply(binop f, int a, int b);
+int call_holder(struct Slot *s, int a, int b);
+int func_ptr_demo(void);
+int expression_demo(int x, int y);
+int literal_demo(void);
+int control_demo(int n);
+static int hidden(int x);
+int storage_demo(void);
+void no_op(void);
+void print_long(long x);
+
+/* ---- file-scope storage: extern, static, tentative definitions ---- */
+
+int tentative;
+extern int tentative;                                /* extern redeclaration */
+static int internal_counter = 0;                     /* internal linkage */
+static long g_wide = 1L << 40;                       /* constant initializer */
+char g_message[] = "global";                         /* inferred array size */
+char *g_ptr = "literal";                             /* address constant */
+int g_arr[N_ELEMS] = {1, 2, 3, 4};                   /* enum constant as bound */
+Point g_point = {7, 8};                              /* global struct initializer */
+binop g_op = &add;                                   /* function address constant */
+
+/* ---- functions ---- */
+
+int add(int a, int b) { return a + b; }
+int sub(int a, int b) { return a - b; }
+
+int many_args(int a, int b, int c, int d, int e, int f, int g, int h) {
+    return a + b + c + d + e + f + g + h;            /* stack arguments */
 }
 
-int print_int(int x) {
-    if (x < 0) {
-        putchar(45);
-        return print_int_negative(x);
+long integer_family(void) {
+    char c = 'A';
+    signed char sc = -3;
+    unsigned char uc = 0xFF;
+    short s = -1000;
+    unsigned short us = 60000;
+    int i = -42;
+    unsigned int ui = 4000000000U;
+    long int li = 1L << 40;
+    unsigned long int uli = 1UL << 40;
+    signed int si = 7;
+    short int shi = 8;
+    unsigned short int usi = 9;
+    int8_t i8 = -128;
+    uint8_t u8 = 255;
+    int16_t i16 = -32768;
+    uint16_t u16 = 65535;
+    int32_t i32 = -2147483647 - 1;
+    uint32_t u32 = 4294967295U;
+    int64_t i64 = -9223372036854775807L - 1L;
+    uint64_t u64 = 18446744073709551615UL;
+
+    c += 1;
+    sc -= 1;
+    uc += 2;
+    s *= 2;
+    us += 1;
+    i = -i;
+    ui /= 2;
+    li += 1L;
+    uli >>= 1;
+    si <<= 1;
+    shi *= 2;
+    usi += 1;
+    i8 >>= 1;
+    u8 -= 1;
+    i16 += 1;
+    u16 -= 1;
+    i32 /= 2;
+    u32 += 1U;
+    i64 += 1L;
+    u64 -= 1UL;
+
+    return (long)c + (long)sc + (long)uc + (long)s + (long)us + (long)i
+         + (long)ui + li + (long)uli + si + shi + usi
+         + (long)i8 + (long)u8 + (long)i16 + (long)u16
+         + (long)i32 + (long)u32 + i64 + (long)(u64 & 0xFFFFUL);
+}
+
+int promotion_demo(void) {
+    char c = 100;
+    short s = 200;
+    unsigned char uc = 250;
+    unsigned int u = 1U;
+    long l = 2L;
+    int sum = c + s;                     /* char/short operands promote to int */
+    long mixed = u + l;                  /* usual arithmetic conversions */
+    return sum + (int)mixed + (int)sizeof(c + c) + (int)sizeof(uc + uc);
+}
+
+int pointer_demo(void) {
+    int x = 10;
+    int y = 20;
+    int *p = &x;
+    int **pp = &p;
+    void *vp = (void *)p;                /* pointer cast */
+    int *back = (int *)vp;
+    int arr[4] = {1, 2, 3, 4};
+    int *q = arr;                        /* array-to-pointer decay */
+    char *msg = "abc";
+    char **spp = &msg;
+    char *cp = (char *)&arr[0];
+    myint m = 5;
+    intptr ip = &m;
+
+    *back = 42;
+    q += 2;                              /* scaled pointer arithmetic */
+    int diff = (int)(q - arr);           /* pointer difference */
+    int bytes = (int)((char *)&arr[3] - cp);
+    int cmp = (q > arr) && (q != 0) && (p == &x);
+
+    *ip += 2;
+    return x + y + *p + *(q - 1) + diff + bytes + cmp + **pp + **spp + m;
+}
+
+int sum_array(int *a, int n) {           /* array parameter decays to pointer */
+    int s = 0;
+    for (int i = 0; i < n; i++) s += a[i];
+    return s;
+}
+
+int sum_row(int (*row)[3]) {             /* pointer to array parameter */
+    return (*row)[0] + (*row)[1] + (*row)[2];
+}
+
+int array_demo(void) {
+    int fixed[5] = {10, 20, 30, 40, 50};
+    int partial[4] = {1, 2};             /* unspecified elements are zero */
+    int inferred[] = {3, 4, 5};          /* size inferred from initializer */
+    int matrix[2][3] = {{1, 2, 3}, {4, 5, 6}};
+    int flat[2][3] = {1, 2, 3, 4, 5, 6}; /* flat brace elision */
+    int *row = matrix[0];
+    int (*prow)[3] = &matrix[1];         /* pointer to array */
+    int *ptrs[3];                        /* array of pointers */
+
+    ptrs[0] = &fixed[0];
+    ptrs[1] = &fixed[1];
+    ptrs[2] = &fixed[2];
+
+    return sum_array(fixed, 5) + sum_array(inferred, 3)
+         + sum_row(matrix + 1) + row[2] + (*prow)[0]
+         + *ptrs[0] + *ptrs[1] + *ptrs[2]
+         + (int)sizeof(matrix) + (int)sizeof(inferred) + partial[3];
+}
+
+int string_demo(void) {
+    char literal[] = "hello";                       /* string initializes array */
+    char escaped[] = "a\nb\tc\x41\101";             /* escapes */
+    char *joined = "ab" "cd";                       /* adjacent concatenation */
+    char *p = literal;                              /* decays to char * */
+    int n = 0;
+    while (p[n]) n++;
+    return n + escaped[1] + escaped[3] + joined[3] + p[0];
+}
+
+Point make_point(int x, int y) { Point p = {x, y}; return p; }
+int point_sum(Point p) { return p.x + p.y; }        /* small struct by value */
+Big make_big(long x) { Big b = {x, x + 1, x + 2}; return b; }
+long big_sum(Big b) { return b.a + b.b + b.c; }     /* large struct by value */
+Big shift_big(Big b) { b.a += 10L; b.b += 20L; b.c += 30L; return b; }
+void clear_point(Point *p) { p->x = 0; p->y = 0; return; }
+
+int struct_demo(void) {
+    Point a = {3, 4};
+    Point b = a;                        /* by-value copy */
+    struct Named n = {{1, 2}, "abc"};   /* nested brace initializer */
+    struct Named n2;
+    struct Named *pn = &n;
+    Point pts[2] = {{5, 6}, {7, 8}};    /* array of structs */
+    Point *pp = &pts[1];
+    Point z = {1, 2};
+    Big big = make_big(100L);
+    Big moved = shift_big(big);
+
+    b.x = 30;
+    n2 = n;                             /* whole-struct assignment */
+    pn->origin.x = 11;
+    pn->origin.y = 12;
+    pn->label[0] = 'X';
+    pp->x = 50;
+    clear_point(&z);
+
+    return a.x + a.y + b.x + b.y + n.origin.x + n.origin.y
+         + n.label[1] + n2.label[2] + n2.origin.x
+         + pts[0].x + pts[0].y + pts[1].x + pts[1].y
+         + point_sum(a) + (int)big_sum(big) + (int)big_sum(moved)
+         + (int)sizeof(struct Named) + z.x + z.y;
+}
+
+int color_name(enum Color c) {
+    switch (c) {
+    case RED: return 0;
+    case GREEN: return 1;
+    case BLUE: return 2;
+    default: return -1;
+    }
+}
+
+int enum_demo(void) {
+    enum Color c = BLUE;                /* enum type is compatible with int */
+    enum { LOCAL = 10 };
+    int local_arr[LOCAL] = {0};
+    int s = 0;
+    local_arr[LOCAL - 1] = c;
+    for (int i = 0; i < LOCAL; i++) s += local_arr[i];
+    return (int)c + color_name(RED) + color_name(GREEN) + color_name(BLUE)
+         + color_name((enum Color)99) + RED + GREEN + BLUE + s
+         + (int)sizeof(local_arr) + N_ELEMS;
+}
+
+int typedef_demo(void) {
+    typedef int T;
+    T a = 1;
+    { typedef long T; T b = 100L; a += (int)b; }     /* inner typedef shadows */
+    { int T = 3; a += T; }                          /* ordinary id shadows */
+    typedef int U;
+    typedef int U;                                  /* same-type redefinition */
+    U u = 4;
+    myint m = 5;
+    Point pt = {1, 2};
+    Point *ppt = &pt;
+    typedef Point P2;
+    P2 copy = pt;
+
+    return a + u + m + pt.x + ppt->y + copy.x + copy.y;
+}
+
+binop pick(int which) { return which ? &add : &sub; }
+int apply(binop f, int a, int b) { return f(a, b); }
+int call_holder(struct Slot *s, int a, int b) { return s->op(a, b); }
+
+int func_ptr_demo(void) {
+    int (*fp)(int, int) = &add;
+    int (*fp2)(int, int) = sub;         /* function designator decays */
+    binop table[2];                     /* array of function pointers */
+    struct Slot slot = {&add, 7};       /* function pointer member */
+    binop chosen = pick(0);
+    binop nullf = 0;
+    void *vp = (void *)&add;
+    binop back = (binop)vp;
+    int r = 0;
+
+    table[0] = &add;
+    table[1] = &sub;
+    r += fp(2, 3);                      /* indirect call */
+    r += (*fp2)(10, 4);                 /* dereference form */
+    r += apply(table[1], 6, 3);
+    r += call_holder(&slot, 8, 9);
+    r += chosen(1, 2);
+    r += back(4, 5);
+    r += (fp == &add);
+    r += (fp2 != 0);                    /* null pointer constant */
+    r += (nullf == 0);
+    r += (int)sizeof(binop);
+    return r;
+}
+
+int expression_demo(int x, int y) {
+    int r = 1;
+    int old;
+
+    r = x + y;
+    r = r - x;
+    r = r * y;
+    r = r / (x + 1);
+    r = r % (y + 1);
+    r = r & 0xFF;
+    r = r | 0x20;
+    r = r ^ 0x11;
+    r = r << 2;
+    r = r >> 1;
+    r = (x < y) && (y >= 0);
+    r = (x > y) || (y == 0);
+    r = (x == y) + (x != y) + (x < y) + (x <= y) + (x > y) + (x >= y);
+    r = (x > y) ? x : y;
+
+    r += 10; r -= 5; r *= 3; r /= 2; r %= 97;
+    r &= 0x7F; r |= 0x40; r ^= 0x15; r <<= 1; r >>= 1;
+
+    r = -r;
+    r = +r;
+    r = ~r;
+    r = !r;
+    old = r++;
+    old = ++r;
+    old = r--;
+    old = --r;
+    r = (int)sizeof(r);
+    r = (int)sizeof(int);
+    int *p = &r;
+    r = *p;
+    return r + old;
+}
+
+int literal_demo(void) {
+    int dec = 42;
+    int hex = 0xFF;
+    int oct = 010;
+    int chr = 'a';
+    unsigned int u = 10U;
+    long l = 100000L;
+    unsigned long ul = 10UL;
+    unsigned long from_hex = 0xFFu;
+    unsigned long lu = 0x10lu;
+    char nl = '\n';
+    char hexc = '\x41';
+    char octc = '\101';
+    char *s = "a\nb\tc\x41\101" "d";
+    return dec + hex + oct + chr + (int)u + (int)l + (int)ul
+         + (int)from_hex + (int)lu + nl + hexc + octc
+         + s[1] + s[3] + s[7];
+}
+
+int control_demo(int n) {
+    int i = 0;
+    int sum = 0;
+    ;                                   /* null statement */
+    while (i < n) {
+        i++;
+        if (i % 2 == 0) continue;
+        sum += i;
+        if (sum > 100) break;
+    }
+    do {
+        sum--;
+    } while (sum > 50 && i < 100);
+    for (int j = 0; j < 4; j++) {
+        if (j == 2) continue;
+        sum += j;
+    }
+again:
+    if (i < 7) { i++; goto again; }     /* goto and labeled statement */
+    switch (i) {                        /* switch with fallthrough/default */
+    case 4:
+        sum += 10;
+        break;
+    case 7:
+        sum += 100;
+    case 8:
+        sum += 1000;
+        break;
+    default:
+        sum += 10000;
+        break;
+    }
+    if (sum < 0) {
+        sum = 0;
     } else {
-        return print_int_negative(-x);
+        sum += 1;
     }
+    return sum;
 }
 
-int print_int_negative(int x) {
-    int last_digit;
-    int ret;
+static int hidden(int x) { return x * 2; }  /* internal linkage function */
 
-    if (x > -10) {
-        last_digit = -(x % 10);
-        return putchar(last_digit + 48);
+int storage_demo(void) {
+    extern int tentative;               /* block-scope extern */
+    static int calls = 0;               /* static local storage */
+    calls += 1;
+    tentative = (int)sizeof(g_arr) + calls;
+    internal_counter += hidden(2);
+    g_wide += (long)tentative;
+    g_arr[tentative % N_ELEMS] = hidden(tentative);
+    g_point.x = tentative;
+    g_point.y = (int)(g_wide & 0xFFL);
+    g_ptr = g_message;
+    if (g_op != 0) tentative = g_op(g_point.x, g_point.y);
+    return tentative + internal_counter + (int)(g_wide & 0xFFL)
+         + g_arr[N_ELEMS - 1] + g_point.x + g_point.y
+         + g_message[2] + g_ptr[3];
+}
+
+void no_op(void) { return; }
+
+void print_long(long x) {
+    char buf[24];
+    int n = 0;
+    unsigned long m;
+    if (x < 0) {
+        putchar('-');
+        m = (unsigned long)(-(x + 1L)) + 1UL;
+    } else {
+        m = (unsigned long)x;
     }
-
-    ret = print_int_negative(x / 10);
-
-    last_digit = -(x % 10);
-    putchar(last_digit + 48);
-
-    return ret;
+    do {
+        buf[n] = (char)(m % 10UL) + '0';
+        n++;
+        m /= 10UL;
+    } while (m != 0);
+    while (n > 0) {
+        n--;
+        putchar(buf[n]);
+    }
 }
 
 int main(void) {
-    int ret = 0;
-    for (int i = 0; i < 10000000; i ++) {
-        ret = lots_of_args(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, ret, 13, 14, 15);
-    }
-
-    print_int(ret);
-    putchar(10);
-
-    return ret == 150000000;
+    long total = 0;
+    no_op();
+    total += integer_family();
+    total += promotion_demo();
+    total += pointer_demo();
+    total += array_demo();
+    total += string_demo();
+    total += struct_demo();
+    total += enum_demo();
+    total += typedef_demo();
+    total += func_ptr_demo();
+    total += expression_demo(5, 3);
+    total += literal_demo();
+    total += control_demo(5);
+    total += storage_demo();
+    total += storage_demo();
+    total += many_args(1, 2, 3, 4, 5, 6, 7, 8);
+    print_long(total);
+    putchar('\n');
+    return 0;
 }
 ```
 
