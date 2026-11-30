@@ -616,7 +616,7 @@ and static_layout t typed =
       go 0 def.Types.members inits
   | _, SingleInit e -> (
       match address_constant e with
-      | Some name -> [ Types.InitAddr name ]
+      | Some (name, off) -> [ Types.InitAddr (name, off, Types.size t) ]
       | None -> (
           match Const_eval.eval e with
           | Some (v, _) -> [ Types.InitValue (Types.normalize t v, t) ]
@@ -626,27 +626,68 @@ and static_layout t typed =
 (* A static initializer may hold the address of a static object, a function,
    or the decayed address of a string literal / array. *)
 and address_constant e =
-  let rec go = function
-    | AddrOf (Var name) -> Some name
+  let int_offset e =
+    match Const_eval.eval e with
+    | Some (v, _) -> Some (Int64.to_int v)
+    | None -> None
+  in
+  let scale_of ptr_t =
+    match ptr_t with Types.Pointer p -> Types.size p | _ -> 1
+  in
+  let static_base name =
+    match Symbols.get_opt name with
+    | Some { attrs = StaticAttr _ | FunAttr _; _ } -> Some (name, 0)
+    | _ -> None
+  in
+  let rec go e =
+    match e with
+    | AddrOf l -> place l
     | Cast (Types.Pointer _, Var name)
       when Types.is_array (get_type (Var name))
            || Types.is_funtype (get_type (Var name)) ->
-        Some name
+        static_base name
     | Cast (_, e) -> go e
+    | Binary (Add, a, b) -> (
+        match go a with
+        | Some (n, off) ->
+            Option.map
+              (fun k -> (n, off + (k * scale_of (get_type a))))
+              (int_offset b)
+        | None ->
+            Option.bind (go b) (fun (n, off) ->
+                Option.map
+                  (fun k -> (n, off + (k * scale_of (get_type b))))
+                  (int_offset a)))
+    | Binary (Subtract, a, b) ->
+        Option.bind (go a) (fun (n, off) ->
+            Option.map
+              (fun k -> (n, off - (k * scale_of (get_type a))))
+              (int_offset b))
+    | _ -> None
+  and place l =
+    match l with
+    | Var name -> static_base name
+    | Deref p -> go p
+    | Dot (base, member) -> (
+        match place base with
+        | Some (n, off) -> (
+            match get_type base with
+            | Types.Structure tag -> (
+                match struct_member tag member with
+                | Some m -> Some (n, off + m.Types.member_offset)
+                | None -> None)
+            | _ -> None)
+        | None -> None)
     | _ -> None
   in
-  match go e with
-  | Some name -> (
-      match Symbols.get_opt name with
-      | Some { attrs = StaticAttr _ | FunAttr _; _ } -> Some name
-      | _ -> None)
-  | _ -> None
+  go e
 
 and scalar_static_init t typed =
   match typed with
   | SingleInit e -> (
       match address_constant e with
-      | Some name -> Symbols.AggregateInit [ Types.InitAddr name ]
+      | Some (name, off) ->
+          Symbols.AggregateInit [ Types.InitAddr (name, off, Types.size t) ]
       | None -> (
           match Const_eval.eval e with
           | Some (v, _) -> Symbols.Initial (Types.normalize t v)

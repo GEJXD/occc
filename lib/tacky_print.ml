@@ -96,7 +96,9 @@ let pp_tl out = function
           | Types.InitValue (v, vt) ->
               Format.fprintf out "%Ld:%s" v (Types.to_string vt)
           | Types.InitZero n -> Format.fprintf out "zero(%d)" n
-          | Types.InitAddr s -> Format.fprintf out "&%s" s)
+          | Types.InitAddr (s, off, _) ->
+              if off = 0 then Format.fprintf out "&%s" s
+              else Format.fprintf out "&%s%+d" s off)
         out init;
       Format.pp_close_box out ()
 

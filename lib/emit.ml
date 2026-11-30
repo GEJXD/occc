@@ -288,8 +288,19 @@ let emit_top_level chan = function
                 in
                 Printf.fprintf chan "\t%s %Ld\n" directive v
             | Types.InitZero n -> Printf.fprintf chan "\t.zero %d\n" n
-            | Types.InitAddr s ->
-                Printf.fprintf chan "\t.quad %s\n" (show_label s))
+            | Types.InitAddr (s, off, width) ->
+                let directive =
+                  match width with
+                  | 1 -> ".byte"
+                  | 2 -> ".short"
+                  | 4 -> ".long"
+                  | _ -> ".quad"
+                in
+                let addr =
+                  if off = 0 then show_label s
+                  else Printf.sprintf "%s%+d" (show_label s) off
+                in
+                Printf.fprintf chan "\t%s %s\n" directive addr)
           init
       end
 

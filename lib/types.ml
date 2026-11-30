@@ -216,5 +216,7 @@ let define_struct tag members =
 type static_init =
   | InitValue of Int64.t * t
   | InitZero of int
-  | InitAddr of string (* address of a static object / string literal *)
+  | InitAddr of string * int * int
+      (* address of a static object / string literal: symbol, byte offset,
+         and the width of the slot being initialized *)
 [@@deriving show]

@@ -1348,6 +1348,20 @@ skip:
     ( "for_scope",
       "typedef int T;\n\
        int main(void) { int r = 0; for (int T = 0; T < 3; T++) { r += T; } T x = 4; return r == 3 && x == 4 ? 0 : 1; }\n" );
+    ( "addr_const",
+      "int arr[3] = {1,2,3};\n\
+       int *pe = &arr[1];\n\
+       int *pa = arr + 2;\n\
+       int *pn = &arr[2] - 1;\n\
+       struct S { int a; int b; }; struct S s = {7,9}; int *pm = &s.b;\n\
+       struct In { int x; int y; }; struct Out { struct In i; int z; };\n\
+       struct Out o = {{1,2},3}; int *pi = &o.i.y;\n\
+       char *ps = \"abc\" + 1;\n\
+       int a2[2] = {5,6}; int b2[2] = {7,8};\n\
+       int *tbl[2] = {&a2[1], &b2[0]};\n\
+       int main(void) {\n\
+       return *pe == 2 && *pa == 3 && *pn == 2 && *pm == 9 && *pi == 2 && ps[0] == 98 && ps[1] == 99 && *tbl[0] == 6 && *tbl[1] == 7 ? 0 : 1;\n\
+       }\n" );
   ]
 
 (* Helper declarations/definitions injected for specific programs. *)
