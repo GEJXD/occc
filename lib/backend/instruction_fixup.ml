@@ -25,6 +25,9 @@ let rec fixup_instruction instr =
   match instr with
   (* drop redundant register-to-self moves (often produced by allocation) *)
   | Mov (_, src, dst) when src = dst -> []
+  (* a GOT load reads memory; a memory destination needs a scratch register *)
+  | Mov (Quadword, GotPCRel name, dst) when is_mem dst ->
+      [ Mov (Quadword, GotPCRel name, Reg R10); Mov (Quadword, Reg R10, dst) ]
   (* conversions: the extend instructions need a register destination and
      cannot take immediates; route through scratch as needed *)
   | SignExtend { src_size; dst_size; src; dst } ->

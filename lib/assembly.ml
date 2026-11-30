@@ -24,6 +24,7 @@ type operand =
   | Stack of int
   | Data of string
   | Mem of reg (* indirect: address held in a register *)
+  | GotPCRel of string (* external symbol address loaded from the GOT *)
 
 type unary_operator = Neg | Not
 

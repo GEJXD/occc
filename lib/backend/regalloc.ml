@@ -24,7 +24,7 @@ let node_of_operand = function
       if Symbols.is_static s || Symbols.is_address_taken s
          || Types.is_aggregate (Symbols.get s).t then None
       else Some (Node.Pseudo s)
-  | Imm _ | Stack _ | Data _ | Mem _ -> None
+  | Imm _ | Stack _ | Data _ | Mem _ | GotPCRel _ -> None
 
 let nodes_of_operands ops = List.filter_map node_of_operand ops
 

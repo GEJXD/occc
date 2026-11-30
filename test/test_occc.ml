@@ -1362,6 +1362,10 @@ skip:
        int main(void) {\n\
        return *pe == 2 && *pa == 3 && *pn == 2 && *pm == 9 && *pi == 2 && ps[0] == 98 && ps[1] == 99 && *tbl[0] == 6 && *tbl[1] == 7 ? 0 : 1;\n\
        }\n" );
+    ( "extern_fptr",
+      "int putchar(int);\n\
+       int (*gp)(int) = &putchar;\n\
+       int main(void) { int (*p)(int) = &putchar; p(65); gp(66); putchar(10); return 0; }\n" );
   ]
 
 (* Helper declarations/definitions injected for specific programs. *)

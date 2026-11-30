@@ -66,7 +66,11 @@ let is_static name =
   with Not_found -> false
 
 let bindings () = Hashtbl.to_seq symbol_table |> List.of_seq
-let is_defined = Hashtbl.mem symbol_table
+let is_defined name =
+  match get_opt name with
+  | Some { attrs = FunAttr { defined; _ }; _ } -> defined
+  | Some { attrs = StaticAttr { init; _ }; _ } -> init <> NoInitializer
+  | _ -> false
 
 (* management function stack frame size *)
 let set_bytes_required name bytes_requires =

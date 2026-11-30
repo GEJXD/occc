@@ -454,14 +454,18 @@ let convert_instruction = function
       (* keeping the low bytes is just a narrow move *)
       Assembly.[ Mov (size_of_val dst, convert_val src, convert_val dst) ]
   | Tacky.AddrOf { src; dst } ->
-      (* the address of a function is its label; a variable's address is a
-         stack/data slot resolved by replace_pseudos *)
-      let src_op =
-        match Symbols.get_opt src with
-        | Some { attrs = Symbols.FunAttr _; _ } -> Data src
-        | _ -> Pseudo src
-      in
-      Assembly.[ Lea (src_op, convert_val dst) ]
+      (* Symbols defined in this translation unit use PC-relative addresses;
+         external symbols go through the GOT so the object links as a PIE
+         without text relocations. *)
+      let dst = convert_val dst in
+      (match Symbols.get_opt src with
+      | Some { attrs = Symbols.FunAttr _; _ } ->
+          if Symbols.is_defined src then Assembly.[ Lea (Data src, dst) ]
+          else Assembly.[ Mov (Quadword, GotPCRel src, dst) ]
+      | Some { attrs = Symbols.StaticAttr _; _ } ->
+          if Symbols.is_defined src then Assembly.[ Lea (Pseudo src, dst) ]
+          else Assembly.[ Mov (Quadword, GotPCRel src, dst) ]
+      | _ -> Assembly.[ Lea (Pseudo src, dst) ])
   | Tacky.Load { src; dst } ->
       Assembly.
         [

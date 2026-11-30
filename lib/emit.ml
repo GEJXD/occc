@@ -89,6 +89,7 @@ let show_operand size = function
   | Pseudo name -> Printf.sprintf "%%%s" name
   | Data name -> Printf.sprintf "%s(%%rip)" (show_label name)
   | Mem reg -> Printf.sprintf "(%s)" (show_reg Quadword reg)
+  | GotPCRel name -> Printf.sprintf "%s@GOTPCREL(%%rip)" (show_label name)
 
 let show_byte_operand = function
   | Reg reg -> show_reg Byte reg
