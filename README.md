@@ -121,20 +121,44 @@ a static, NUL-terminated `char` array that decays to `char *`.
 
 With `-O1`, a TACKY-level optimization pipeline runs to a fixed point:
 
-- Constant folding (32-bit semantics) and constant-branch simplification
-- Copy propagation
+- Constant folding at the operands' type width (signed/unsigned, 32- and
+  64-bit) and constant-branch simplification
+- Algebraic simplification and strength reduction: identities (`x+0`, `x*1`,
+  `x&0`, `x^x`, ...), self-comparisons, multiply/divide/remainder by powers of
+  two lowered to shifts and masks (with the sign-bias sequence for signed
+  truncation), constants canonicalized to the right operand, `!` of a
+  comparison fused into the inverted comparison
+- Copy and constant propagation across basic blocks (forward must-analysis;
+  entries aliasable through pointers or calls are purged)
+- Jump threading through empty labels
 - Unreachable code elimination
-- Dead store elimination (backward liveness; stores to static variables are preserved)
+- Dead store elimination (backward liveness; stores to static or
+  address-taken variables are preserved)
+
+At `-O1` the backend also lowers division and remainder by integer constants
+to magic-number multiply sequences (high-half `imul`/`mul`, shifts and
+add-back) instead of `idiv`, and pointer arithmetic with scale 1/2/4/8 to a
+single scaled `lea`.
+
+A peephole pass runs on the final assembly at every optimization level:
+compare/materialize/branch sequences fuse into compare-and-branch when the
+condition temporary is dead, `lea`'d stack/data addresses are forwarded into
+the loads and stores that consume them (dropping the address computation when
+it is dead), jumps to the next label are removed, and `cmp $0, reg` becomes
+`test`.
 
 ### Register allocation
 
 The backend performs graph-coloring register allocation (Briggs-style optimistic
-coloring) over an interference graph built from liveness analysis. Twelve
-registers are allocatable (`eax`, `ecx`, `edx`, `edi`, `esi`, `r8d`, `r9d`,
-`ebx`, `r12d`–`r15d`); `r10d`/`r11d` are reserved as scratch. Callee-saved
-registers are saved/restored in the prologue/epilogue, and the stack frame is
-kept 16-byte aligned. Values that cannot be colored are spilled to the stack.
-Use `--no-regalloc` to keep every value on the stack (useful for debugging).
+coloring) over an interference graph built from liveness analysis. Copy-related
+pseudoregisters are coalesced first (aggressive coalescing with the Briggs
+test), so most copies disappear as self-moves; optimistic spills are chosen by
+a use-frequency/degree cost heuristic. Twelve registers are allocatable
+(`eax`, `ecx`, `edx`, `edi`, `esi`, `r8d`, `r9d`, `ebx`, `r12d`–`r15d`);
+`r10d`/`r11d` are reserved as scratch. Callee-saved registers are saved/restored
+in the prologue/epilogue, and the stack frame is kept 16-byte aligned. Values
+that cannot be colored are spilled to the stack. Use `--no-regalloc` to keep
+every value on the stack (useful for debugging).
 
 ### Diagnostics
 
