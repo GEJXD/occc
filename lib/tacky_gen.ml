@@ -290,6 +290,10 @@ and emit_tacky_for_exp (ctx : Context.t) (e : Ast.exp) =
   | Ast.Conditional { condition; then_result; else_result } ->
       emit_conditional_expression ctx condition then_result else_result
   | Ast.FunCall { f; args } -> emit_fun_call ctx f args
+  | Ast.Comma (e1, e2) ->
+      let instrs1, _ = emit_tacky_for_exp ctx e1 in
+      let instrs2, v2 = emit_tacky_for_exp ctx e2 in
+      (instrs1 @ instrs2, v2)
 
 and emit_unary_expression (ctx : Context.t) op inner =
   if op = Ast.Plus then (* promotion cast already inserted *)

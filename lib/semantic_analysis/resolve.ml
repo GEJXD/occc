@@ -127,6 +127,8 @@ let rec resolve_exp id_map e =
             };
         loc = e.loc;
       }
+  | Comma (e1, e2) ->
+      { it = Comma (resolve_exp id_map e1, resolve_exp id_map e2); loc = e.loc }
 
 let resolve_optional_exp id_map = Option.map (resolve_exp id_map)
 

@@ -80,6 +80,10 @@ support file scope declarations and multi-file compilation.
 - Binary Operators: `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<`, `>>`, `&&`, `||`, `==`, `!=`, `<`, `<=`, `>`, `>=`
 - Compound Operators: `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`
 - Assignment: `=`
+- Comma Operator: `e1, e2` (evaluates `e1` for side effects, yields `e2`);
+  lowest precedence, left-associative; usable in `for` headers and parenthesized
+  expressions, but not where comma is a separator (arguments, declarators,
+  initializers, enumerators)
 - Conditional Operator: `cond ? then_exp : else_exp`
 - Function Call, including indirect calls through function pointers.
 - Postfix: array subscript `a[i]`, struct member `s.x`, pointer member `p->x`
@@ -104,7 +108,7 @@ support file scope declarations and multi-file compilation.
 
 ### unsupported features
 
-Floating-Points, Dynamic Memory Allocation, the comma operator, `long long`, `union`, variable-length arrays, anonymous structs/unions, flexible array members, etc.
+Floating-Points, Dynamic Memory Allocation, `long long`, `union`, variable-length arrays, anonymous structs/unions, flexible array members, etc.
 
 ### Literals
 

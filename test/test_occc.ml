@@ -1395,6 +1395,18 @@ skip:
        g_a = f(); g_b = g();\n\
        return c + *p + arr[2] + x + y + s.x + s.y + (int)s.z + (int)s.w + sum + g_a + g_b == 76 ? 0 : 1;\n\
        }\n" );
+    ( "comma_op",
+      "int putchar(int);\n\
+       int main(void) {\n\
+       int i, j, sum = 0;\n\
+       for (i = 0, j = 10; i < j; i++, j--) sum += i + j;\n\
+       int a = (1, 2, 3);\n\
+       int b = (a++, a + 10);\n\
+       int c = 0;\n\
+       c = (c = 5, c + 1);\n\
+       int arr[2] = { (1, 2), (3, 4) };\n\
+       return sum + a + b + c + arr[0] + arr[1] == 80 ? 0 : 1;\n\
+       }\n" );
   ]
 
 (* Helper declarations/definitions injected for specific programs. *)

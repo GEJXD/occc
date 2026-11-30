@@ -59,6 +59,7 @@ type compound_operator =
    parse the inner exp *)
 type exp_node =
   | Constant of Int64.t * Types.t
+  | Comma of exp * exp (* e1, e2: evaluate e1, result is e2 *)
   (* inserted by the type checker: convert inner expression to target type *)
   | Cast of Types.t * exp
   | Var of string

@@ -212,6 +212,7 @@ module Private = struct
         | _ -> None)
     | Ast.PreIncr e | Ast.PreDecr e | Ast.PostIncr e | Ast.PostDecr e ->
         type_of_exp ctx e
+    | Ast.Comma (_, e2) -> type_of_exp ctx e2
 
   let is_typedef_name = function
     | T.Identifier name -> Hashtbl.mem typedefs name
@@ -391,6 +392,7 @@ module Private = struct
     | T.PercentEqual | T.AmpersandEqual | T.PipeEqual | T.CaretEqual
     | T.LeftShiftEqual | T.RightShiftEqual ->
         Some 1
+    | T.Comma -> Some 0
     | _ -> None
 
   let parse_int tokens =
@@ -739,7 +741,7 @@ module Private = struct
       let value =
         if Tok_stream.peek tokens = T.EqualSign then begin
           let _ = Tok_stream.take_token tokens in
-          let e = parse_exp ctx 0 tokens in
+          let e = parse_exp ctx 1 tokens in
           match Const_eval.eval ~type_of:(type_of_exp ctx) ctx.types e with
           | Some (v, t) ->
               if not (enum_value_fits_int v t) then
@@ -814,7 +816,7 @@ module Private = struct
   and parse_array_size ctx tokens =
     if Tok_stream.peek tokens = T.CloseBracket then -1
     else
-      let e = parse_exp ctx 0 tokens in
+      let e = parse_exp ctx 1 tokens in
       match Const_eval.eval ~type_of:(type_of_exp ctx) ctx.types e with
       | Some (v, _) ->
           if v < 0L then raise (ParserError "Array size must not be negative");
@@ -967,7 +969,7 @@ module Private = struct
     | _ -> parse_postfix ctx tokens
 
   and parse_argument_list ctx tokens =
-    let arg = parse_exp ctx 0 tokens in
+    let arg = parse_exp ctx 1 tokens in
     if Tok_stream.peek tokens = T.Comma then
       let _ = Tok_stream.take_token tokens in
       arg :: parse_argument_list ctx tokens
@@ -1011,8 +1013,12 @@ module Private = struct
                 it = Ast.CompoundAssign (operator, left, right);
                 loc = left.loc;
               }
+            else if next = T.Comma then
+              let _ = Tok_stream.take_token tokens in
+              let right = parse_exp ctx (prec + 1) tokens in
+              { it = Ast.Comma (left, right); loc = left.loc }
             (* left association *)
-              else
+            else
               let operator = parse_binop tokens in
               let right = parse_exp ctx (prec + 1) tokens in
               { it = Ast.Binary (operator, left, right); loc = left.loc }
@@ -1039,7 +1045,7 @@ module Private = struct
       expect T.CloseBrace tokens;
       Ast.CompoundInit inits
     end
-    else Ast.SingleInit (parse_exp ctx 0 tokens)
+    else Ast.SingleInit (parse_exp ctx 1 tokens)
 
   and parse_initializer_list ctx tokens =
     if Tok_stream.peek tokens = T.CloseBrace then []

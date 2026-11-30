@@ -111,6 +111,7 @@ let rec get_type (ctx : Context.t) exp =
       | Types.FunType { ret_type; _ } -> ret_type
       | _ -> Ast.error exp.loc "Called object is not a function")
   | PreIncr e | PreDecr e | PostIncr e | PostDecr e -> get_type ctx e
+  | Comma (_, e2) -> get_type ctx e2
 
 (* Array-to-pointer decay: an array used as a value becomes a pointer to its
    first element. Represented as a cast to the element pointer; tacky_gen
@@ -228,6 +229,10 @@ let rec typecheck_exp (ctx : Context.t) exp =
         List.map2 (fun a t -> convert_to ctx (typecheck_exp ctx a) t) args param_types
       in
       { it = FunCall { f; args }; loc = exp.loc }
+  | Comma (e1, e2) ->
+      let e1 = typecheck_exp ctx e1 in
+      let e2 = decay ctx (typecheck_exp ctx e2) in
+      { it = Comma (e1, e2); loc = exp.loc }
   | Unary (Not, inner) -> { it = Unary (Not, typecheck_cond ctx inner); loc = exp.loc }
   | Unary (op, inner) ->
       let inner = typecheck_exp ctx inner in

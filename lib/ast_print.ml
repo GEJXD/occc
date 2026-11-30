@@ -159,6 +159,12 @@ let rec print_exp (ctx : Context.t) ?(indent = 0) exp =
       print_exp ctx ~indent:(indent + 1) operand;
       print_indent indent;
       printf ")\n"
+  | Comma (e1, e2) ->
+      printf "Comma(\n";
+      print_exp ctx ~indent:(indent + 1) e1;
+      print_exp ctx ~indent:(indent + 1) e2;
+      print_indent indent;
+      printf ")\n"
 
 (* ========== Statement Printing ========== *)
 
@@ -450,6 +456,8 @@ let rec print_exp_inline (ctx : Context.t) exp =
   | PreDecr e -> sprintf "(--%s)" (print_exp_inline ctx e)
   | PostIncr e -> sprintf "(%s++)" (print_exp_inline ctx e)
   | PostDecr e -> sprintf "(%s--)" (print_exp_inline ctx e)
+  | Comma (e1, e2) ->
+      sprintf "(%s, %s)" (print_exp_inline ctx e1) (print_exp_inline ctx e2)
 
 let rec init_inline (ctx : Context.t) init =
   match init with
