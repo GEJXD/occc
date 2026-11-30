@@ -99,6 +99,9 @@ let driver target debug opt_level no_regalloc stage output files =
   try do_compile target debug opt_level no_regalloc stage output files with
   | Lexer.LexError msg -> error msg
   | Parser.ParserError msg -> error msg
+  | Types.Incomplete_type msg -> error msg
+  | Not_found -> error "internal error: missing symbol or type (Not_found)"
+  | Invalid_argument msg -> error ("internal error: " ^ msg)
   | Failure msg -> error msg
   | Sys_error msg -> error msg
 

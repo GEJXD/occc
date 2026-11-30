@@ -564,7 +564,7 @@ and emit_init place t init =
                  pi @ emit_init sub elem init)
                inits)
       | Types.Structure tag ->
-          let members = (Hashtbl.find Types.struct_table tag).Types.members in
+          let members = (Types.get_struct tag).Types.members in
           List.concat
             (List.map2
                (fun m init ->

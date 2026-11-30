@@ -33,26 +33,60 @@ type struct_def = {
   struct_align : int;
 }
 
+exception Incomplete_type of string
+
 let struct_table : (string, struct_def) Hashtbl.t = Hashtbl.create 8
+
+(* Internal tag keys (see the parser's tag scope) are mapped back to their
+   source spelling for diagnostics and pretty-printing. *)
+let tag_names : (string, string) Hashtbl.t = Hashtbl.create 8
+
+let register_tag_name key name = Hashtbl.replace tag_names key name
+
+let tag_display key =
+  match Hashtbl.find_opt tag_names key with Some name -> name | None -> key
 
 (* Defined enum tags. Every enum type is compatible with [Int] on this target;
    the table only records which tags have been defined so a later `enum E`
-   specifier can be validated. *)
+   specifier can be validated. Keys are the parser's unique internal tags. *)
 let enum_table : (string, unit) Hashtbl.t = Hashtbl.create 8
 let define_enum tag = Hashtbl.replace enum_table tag ()
 let enum_defined tag = Hashtbl.mem enum_table tag
 
 let reset_structs () =
   Hashtbl.reset struct_table;
-  Hashtbl.reset enum_table
+  Hashtbl.reset enum_table;
+  Hashtbl.reset tag_names
+
+let get_struct_opt tag = Hashtbl.find_opt struct_table tag
+
+let get_struct tag =
+  match get_struct_opt tag with
+  | Some def -> def
+  | None ->
+      raise
+        (Incomplete_type
+           (Printf.sprintf "struct %s is incomplete" (tag_display tag)))
+
+(* A type is complete when every object it contains has a known size. Pointers
+   are always complete, even when their pointee is not. *)
+let rec is_complete = function
+  | Char | SChar | UChar | Short | UShort | Int | UInt | Long | ULong
+  | Pointer _ ->
+      true
+  | Array (elem, n) -> n >= 0 && is_complete elem
+  | Structure tag -> Option.is_some (get_struct_opt tag)
+  | Void | FunType _ -> false
 
 let rec size = function
   | Char | SChar | UChar -> 1
   | Short | UShort -> 2
   | Int | UInt -> 4
   | Long | ULong | Pointer _ -> 8
-  | Array (elem, n) -> size elem * n
-  | Structure tag -> (Hashtbl.find struct_table tag).struct_size
+  | Array (elem, n) ->
+      if n < 0 then raise (Incomplete_type "array has unknown size")
+      else size elem * n
+  | Structure tag -> (get_struct tag).struct_size
   | Void -> failwith "Internal error: void has no object size"
   | FunType _ -> failwith "Internal error: function type has no object size"
 
@@ -64,7 +98,7 @@ let rec alignment = function
   | Int | UInt -> 4
   | Long | ULong | Pointer _ -> 8
   | Array (elem, _) -> alignment elem
-  | Structure tag -> (Hashtbl.find struct_table tag).struct_align
+  | Structure tag -> (get_struct tag).struct_align
   | Void | FunType _ -> failwith "Internal error: type has no alignment"
 
 let is_signed = function
@@ -81,6 +115,10 @@ let is_array = function Array _ -> true | _ -> false
 let is_structure = function Structure _ -> true | _ -> false
 let is_aggregate = function Array _ | Structure _ -> true | _ -> false
 let is_funtype = function FunType _ -> true | _ -> false
+
+let is_integer = function
+  | Char | SChar | UChar | Short | UShort | Int | UInt | Long | ULong -> true
+  | Pointer _ | Array _ | Structure _ | Void | FunType _ -> false
 
 (* Integer promotions: every type narrower than int becomes int (all its
    values fit). Types at least as wide as int are unchanged. *)
@@ -127,7 +165,7 @@ let rec to_string = function
   | ULong -> "unsigned long"
   | Pointer t -> to_string t ^ "*"
   | Array (elem, n) -> to_string elem ^ "[" ^ string_of_int n ^ "]"
-  | Structure tag -> "struct " ^ tag
+  | Structure tag -> "struct " ^ tag_display tag
   | Void -> "void"
   | FunType _ -> "function"
 
@@ -138,6 +176,17 @@ let round_up n a = if a = 0 then n else ((n + a - 1) / a) * a
    can see the layout. Members arrive in declaration order. *)
 let define_struct tag members =
   if members = [] then failwith "Empty struct is not supported";
+  let names = Hashtbl.create (List.length members) in
+  List.iter
+    (fun (name, t) ->
+      if Hashtbl.mem names name then
+        raise (Failure ("Duplicate struct member '" ^ name ^ "'"));
+      Hashtbl.replace names name ();
+      if not (is_complete t) then
+        raise
+          (Incomplete_type
+             (Printf.sprintf "member '%s' has an incomplete type" name)))
+    members;
   let offset = ref 0 and max_align = ref 1 in
   let layout =
     List.map

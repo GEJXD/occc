@@ -910,7 +910,7 @@ let scalar_leaves t =
   let rec go t off prefix =
     match t with
     | Types.Structure tag ->
-        let def = Hashtbl.find Types.struct_table tag in
+        let def = Types.get_struct tag in
         List.concat_map
           (fun m ->
             go m.Types.member_type
