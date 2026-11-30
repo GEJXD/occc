@@ -258,6 +258,33 @@ let simplify_instruction (ctx : Context.t) prev instr =
         Binary
           { op = Add; src1 = ptr; src2 = Constant (Int64.mul c (Int64.of_int scale), t); dst };
       ]
+  (* Redundant integer conversions: a truncate to the same/wider width is a
+     copy; an extend immediately truncated back to the source width cancels;
+     same-direction extends chain into one. *)
+  | Truncate { src; dst } ->
+      let width v = Types.size ctx.types (type_of_val ctx.symbols v) in
+      if width src <= width dst then [ Copy { src; dst } ]
+      else begin
+        match prev with
+        | Some (SignExtend { src = a; dst = Var b })
+        | Some (ZeroExtend { src = a; dst = Var b })
+          when (match src with Var s -> s = b | Constant _ -> false)
+               && width a = width dst ->
+            [ Copy { src = a; dst } ]
+        | _ -> [ instr ]
+      end
+  | SignExtend { src; dst } -> (
+      match prev with
+      | Some (SignExtend { src = a; dst = Var b })
+        when (match src with Var s -> s = b | Constant _ -> false) ->
+          [ SignExtend { src = a; dst } ]
+      | _ -> [ instr ])
+  | ZeroExtend { src; dst } -> (
+      match prev with
+      | Some (ZeroExtend { src = a; dst = Var b })
+        when (match src with Var s -> s = b | Constant _ -> false) ->
+          [ ZeroExtend { src = a; dst } ]
+      | _ -> [ instr ])
   | _ -> [ instr ]
 
 let simplify_algebra (ctx : Context.t) body =

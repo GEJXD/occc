@@ -137,6 +137,9 @@ With `-O1`, a TACKY-level optimization pipeline runs to a fixed point:
   two lowered to shifts and masks (with the sign-bias sequence for signed
   truncation), constants canonicalized to the right operand, `!` of a
   comparison fused into the inverted comparison
+- Redundant integer-conversion elimination: a truncate to the same/wider width
+  becomes a copy, an extend immediately truncated back to the source width
+  cancels, and same-direction extends chain into one
 - Copy and constant propagation across basic blocks (forward must-analysis;
   entries aliasable through pointers or calls are purged)
 - Common subexpression elimination, redundant load elimination and

@@ -1426,6 +1426,23 @@ skip:
        ok = ok && (h == 1099511627776LL) && (i == 9223372036854775808ULL);\n\
        return ok ? 0 : 1;\n\
        }\n" );
+    ( "conv_fold",
+      "int putchar(int);\n\
+       int main(void) {\n\
+       int x = 123456;\n\
+       long y = x;\n\
+       int z = y;\n\
+       unsigned int ux = 4000000000U;\n\
+       unsigned long uy = ux;\n\
+       unsigned int uz = uy;\n\
+       long a = (long)x * 3L;\n\
+       int b = a;\n\
+       char c = 65;\n\
+       int d = c;\n\
+       long e = d;\n\
+       int f = e;\n\
+       return (z == 123456) && (uz == 4000000000U) && (b == 370368) && (f == 65) ? 0 : 1;\n\
+       }\n" );
   ]
 
 (* Helper declarations/definitions injected for specific programs. *)
@@ -1826,6 +1843,32 @@ let test_dead_stores _ =
   in
   assert_equal body2 (Tacky_opt.eliminate_dead_stores ctx2 body2)
 
+let test_conversion_fold _ =
+  let open Tacky in
+  let ctx : Context.t = Context.create () in
+  Symbols.add_automatic_var ctx.symbols "x" ~t:Types.Int;
+  Symbols.add_automatic_var ctx.symbols "t" ~t:Types.Long;
+  Symbols.add_automatic_var ctx.symbols "y" ~t:Types.Int;
+  assert_equal
+    [ SignExtend { src = Var "x"; dst = Var "t" };
+      Copy { src = Var "x"; dst = Var "y" } ]
+    (Tacky_opt.simplify_algebra ctx
+       [ SignExtend { src = Var "x"; dst = Var "t" };
+         Truncate { src = Var "t"; dst = Var "y" } ]);
+  Symbols.add_automatic_var ctx.symbols "c" ~t:Types.Char;
+  Symbols.add_automatic_var ctx.symbols "s" ~t:Types.Short;
+  assert_equal
+    [ SignExtend { src = Var "c"; dst = Var "s" };
+      SignExtend { src = Var "c"; dst = Var "t" } ]
+    (Tacky_opt.simplify_algebra ctx
+       [ SignExtend { src = Var "c"; dst = Var "s" };
+         SignExtend { src = Var "s"; dst = Var "t" } ]);
+  Symbols.add_automatic_var ctx.symbols "z" ~t:Types.UInt;
+  assert_equal
+    [ Copy { src = Var "x"; dst = Var "z" } ]
+    (Tacky_opt.simplify_algebra ctx
+       [ Truncate { src = Var "x"; dst = Var "z" } ])
+
 (* ---------- semantic: switch-case normalization ---------- *)
 
 let run_semantic src =
@@ -2129,6 +2172,7 @@ let () =
            "propagation" >:: test_propagation;
            "thread_jumps" >:: test_thread_jumps;
            "dead_stores" >:: test_dead_stores;
+           "conversion_fold" >:: test_conversion_fold;
            "switch_norm" >:: test_switch_norm;
            "semantic_errors" >:: test_semantic_errors;
            "lexer_types" >:: test_lexer_types;
