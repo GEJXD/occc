@@ -629,13 +629,14 @@ module Private = struct
     let rec loop acc =
       if Tok_stream.peek tokens = T.CloseBrace then List.rev acc
       else
-        let name, t = parse_member ctx tokens in
-        if Hashtbl.mem seen name then
-          raise (ParserError ("duplicate member '" ^ name ^ "' in struct"))
-        else begin
-          Hashtbl.replace seen name ();
-          loop ((name, t) :: acc)
-        end
+        let members = parse_member ctx tokens in
+        List.iter
+          (fun (name, _) ->
+            if Hashtbl.mem seen name then
+              raise (ParserError ("duplicate member '" ^ name ^ "' in struct"))
+            else Hashtbl.replace seen name ())
+          members;
+        loop (List.rev_append members acc)
     in
     loop []
 
@@ -645,25 +646,35 @@ module Private = struct
     let base_t, storage_class = parse_type_and_storage_class specs in
     if storage_class <> None then
       error_at decl_pos "Storage class not allowed on a struct member";
-    let decl = parse_declarator ctx tokens in
-    let name_opt, t, _ = process_declarator decl base_t in
-    let name =
-      match name_opt with
-      | Some n -> n
-      | None -> error_at decl_pos "Struct member must have a name"
+    let rec loop acc =
+      let decl = parse_declarator ctx tokens in
+      let name_opt, t, _ = process_declarator decl base_t in
+      let name =
+        match name_opt with
+        | Some n -> n
+        | None -> error_at decl_pos "Struct member must have a name"
+      in
+      if Types.is_funtype t then
+        error_at decl_pos "Struct member cannot have a function type";
+      (match t with
+      | Types.Array (_, -1) ->
+          error_at decl_pos "Flexible array members are not supported"
+      | _ when not (Types.is_complete ctx.types t) ->
+          error_at decl_pos
+            ("Struct member has an incomplete type: "
+            ^ Types.to_string ctx.types t)
+      | _ -> ());
+      let acc = (name, t) :: acc in
+      if Tok_stream.peek tokens = T.Comma then begin
+        let _ = Tok_stream.take_token tokens in
+        loop acc
+      end
+      else begin
+        expect T.Semicolon tokens;
+        List.rev acc
+      end
     in
-    if Types.is_funtype t then
-      error_at decl_pos "Struct member cannot have a function type";
-    (match t with
-    | Types.Array (_, -1) ->
-        error_at decl_pos "Flexible array members are not supported"
-    | _ when not (Types.is_complete ctx.types t) ->
-        error_at decl_pos
-          ("Struct member has an incomplete type: "
-          ^ Types.to_string ctx.types t)
-    | _ -> ());
-    expect T.Semicolon tokens;
-    (name, t)
+    loop []
 
   (* "enum" [tag] [ "{" <enumerator> {"," <enumerator>} "}" ]. Tags obey block
      scope; enumerator constants remain in the ordinary namespace. A defining
@@ -1071,123 +1082,175 @@ module Private = struct
     let specifiers = parse_specifier_list ctx tokens in
     let base_t, storage_class = parse_type_and_storage_class specifiers in
     if Tok_stream.peek tokens = T.Semicolon then
-      begin match base_t with
-      | Types.Structure tag ->
-          let _ = Tok_stream.take_token tokens in
-          let has_struct_specifier =
-            List.exists
-              (function StructSpec _ -> true | _ -> false)
-              specifiers
-          in
-          let tag =
-            if has_struct_specifier then ensure_current_struct_tag ctx tag
-            else tag
-          in
-          let members =
-            match Types.get_struct_opt ctx.types tag with
-            | Some def ->
-                List.map
-                  (fun m -> (m.Types.member_name, m.Types.member_type))
-                  def.Types.members
-            | None -> []
-          in
-          { it = Ast.StructDecl (tag, members); loc }
-      | _ -> (
-          match
-            List.find_opt
-              (function EnumSpec _ -> true | _ -> false)
-              specifiers
-          with
-          | Some (EnumSpec (tag, true)) ->
-              let _ = Tok_stream.take_token tokens in
-              { it = Ast.EnumDecl tag; loc }
-          | _ ->
+      [
+        (match base_t with
+        | Types.Structure tag ->
+            let _ = Tok_stream.take_token tokens in
+            let has_struct_specifier =
+              List.exists
+                (function StructSpec _ -> true | _ -> false)
+                specifiers
+            in
+            let tag =
+              if has_struct_specifier then ensure_current_struct_tag ctx tag
+              else tag
+            in
+            let members =
+              match Types.get_struct_opt ctx.types tag with
+              | Some def ->
+                  List.map
+                    (fun m -> (m.Types.member_name, m.Types.member_type))
+                    def.Types.members
+              | None -> []
+            in
+            { it = Ast.StructDecl (tag, members); loc }
+        | _ -> (
+            match
+              List.find_opt
+                (function EnumSpec _ -> true | _ -> false)
+                specifiers
+            with
+            | Some (EnumSpec (tag, true)) ->
+                let _ = Tok_stream.take_token tokens in
+                { it = Ast.EnumDecl tag; loc }
+            | _ ->
+                raise_error
+                  ~pos:(Tok_stream.position tokens)
+                  ~expected:(Name "a declarator") ~actual:T.Semicolon));
+      ]
+    else
+      (* One specifier list may introduce several declarators separated by
+         commas: `int a, *p, b[3];`. Each declarator derives its own type from
+         the base type and may carry its own initializer. *)
+      let rec loop acc =
+        let dloc = Tok_stream.next_position tokens in
+        let decl = parse_declarator ctx tokens in
+        let name_opt, t, fun_params = process_declarator decl base_t in
+        let name =
+          match name_opt with
+          | Some n -> n
+          | None ->
               raise_error
                 ~pos:(Tok_stream.position tokens)
-                ~expected:(Name "a declarator") ~actual:T.Semicolon)
-      end
-    else
-      let decl = parse_declarator ctx tokens in
-      let name_opt, t, fun_params = process_declarator decl base_t in
-      let name =
-        match name_opt with
-        | Some n -> n
-        | None ->
-            raise_error
-              ~pos:(Tok_stream.position tokens)
-              ~expected:(Name "a declarator") ~actual:(Tok_stream.peek tokens)
-      in
-      if storage_class = Some Ast.Typedef then begin
-        register_typedef name t;
-        expect T.Semicolon tokens;
-        { it = Ast.TypedefDecl (name, t); loc }
-      end
-      else
-        match t with
-        | Types.FunType { ret_type; _ } ->
-            declare_ordinary_name name;
-            register_var_type name t;
-            let params = match fun_params with Some p -> p | None -> [] in
-            (* parameters and the body share the function's scope *)
-            push_scope ();
-            List.iter
-              (fun (n, pt) ->
-                match n with
-                | Some pn ->
-                    declare_ordinary_name pn;
-                    register_var_type pn pt
-                | None -> ())
-              params;
-            let has_body = Tok_stream.peek tokens <> T.Semicolon in
-            let params =
-              List.map
+                ~expected:(Name "a declarator") ~actual:(Tok_stream.peek tokens)
+        in
+        if storage_class = Some Ast.Typedef then begin
+          register_typedef name t;
+          let d = { it = Ast.TypedefDecl (name, t); loc = dloc } in
+          if Tok_stream.peek tokens = T.Comma then begin
+            let _ = Tok_stream.take_token tokens in
+            loop (d :: acc)
+          end
+          else begin
+            expect T.Semicolon tokens;
+            List.rev (d :: acc)
+          end
+        end
+        else
+          match t with
+          | Types.FunType { ret_type; _ } ->
+              declare_ordinary_name name;
+              register_var_type name t;
+              let params = match fun_params with Some p -> p | None -> [] in
+              push_scope ();
+              List.iter
                 (fun (n, pt) ->
                   match n with
-                  | Some pn -> (pn, pt)
-                  | None ->
-                      if has_body then
-                        raise
-                          (ParserError
-                             "Unnamed parameter in function definition")
-                      else (Unique_ids.make_named_temporary ctx.ids "param", pt))
-                params
-            in
-            let body =
-              if Tok_stream.peek tokens = T.Semicolon then begin
-                let _ = Tok_stream.take_token tokens in
-                None
+                  | Some pn ->
+                      declare_ordinary_name pn;
+                      register_var_type pn pt
+                  | None -> ())
+                params;
+              let is_definition = Tok_stream.peek tokens = T.OpenBrace in
+              let params =
+                List.map
+                  (fun (n, pt) ->
+                    match n with
+                    | Some pn -> (pn, pt)
+                    | None ->
+                        if is_definition then
+                          raise
+                            (ParserError
+                               "Unnamed parameter in function definition")
+                        else (Unique_ids.make_named_temporary ctx.ids "param", pt))
+                  params
+              in
+              if is_definition then begin
+                if acc <> [] then
+                  raise
+                    (ParserError
+                       "Function definition cannot follow a comma in a declaration");
+                let body = Some (Ast.Block (parse_block_body ctx tokens)) in
+                pop_scope ();
+                List.rev
+                  ({
+                     it =
+                       Ast.FunDecl
+                         { name; ret_type; storage_class; params; body; loc = dloc };
+                     loc = dloc;
+                   }
+                  :: acc)
               end
-              else Some (Ast.Block (parse_block_body ctx tokens))
-            in
-            pop_scope ();
-            {
-              it =
-                Ast.FunDecl { name; ret_type; storage_class; params; body; loc };
-              loc;
-            }
-        | _ ->
-            if t = Types.Void then raise (ParserError "Variable of type void");
-            declare_ordinary_name name;
-            let init =
-              if Tok_stream.peek tokens = T.EqualSign then begin
-                let _ = Tok_stream.take_token tokens in
-                Some (parse_initializer ctx tokens)
+              else begin
+                pop_scope ();
+                let d =
+                  {
+                    it =
+                      Ast.FunDecl
+                        { name; ret_type; storage_class; params; body = None; loc = dloc };
+                    loc = dloc;
+                  }
+                in
+                if Tok_stream.peek tokens = T.Comma then begin
+                  let _ = Tok_stream.take_token tokens in
+                  loop (d :: acc)
+                end
+                else begin
+                  expect T.Semicolon tokens;
+                  List.rev (d :: acc)
+                end
               end
-              else None
-            in
-            expect T.Semicolon tokens;
-            register_var_type name (infer_parser_array_type t init);
-            { it = Ast.VarDecl { name; t; storage_class; init; loc }; loc }
+          | _ ->
+              if t = Types.Void then raise (ParserError "Variable of type void");
+              declare_ordinary_name name;
+              let init =
+                if Tok_stream.peek tokens = T.EqualSign then begin
+                  let _ = Tok_stream.take_token tokens in
+                  Some (parse_initializer ctx tokens)
+                end
+                else None
+              in
+              register_var_type name (infer_parser_array_type t init);
+              let d =
+                { it = Ast.VarDecl { name; t; storage_class; init; loc = dloc }; loc = dloc }
+              in
+              if Tok_stream.peek tokens = T.Comma then begin
+                let _ = Tok_stream.take_token tokens in
+                loop (d :: acc)
+              end
+              else begin
+                expect T.Semicolon tokens;
+                List.rev (d :: acc)
+              end
+      in
+      loop []
 
   (* <for-init> ::= <variable-declaration> | [ <exp> ] ";" *)
   and parse_for_init ctx tokens =
     if is_specifier (Tok_stream.peek tokens) then
-      match (parse_declaration ctx tokens).it with
-      | Ast.VarDecl vd -> Ast.InitDecl vd
-      | _ ->
-          raise
-            (ParserError
-               "Found a function declaration in a for loop initialzer.")
+      let decls = parse_declaration ctx tokens in
+      let vds =
+        List.map
+          (fun d ->
+            match d.it with
+            | Ast.VarDecl vd -> vd
+            | _ ->
+                raise
+                  (ParserError
+                     "Found a function declaration in a for loop initializer."))
+          decls
+      in
+      Ast.InitDecl vds
     else
       let opt_e = parse_optional_exp ctx T.Semicolon tokens in
       Ast.InitExp opt_e
@@ -1297,8 +1360,8 @@ module Private = struct
 
   and parse_block_item ctx tokens =
     if is_specifier (Tok_stream.peek tokens) then
-      Ast.D (parse_declaration ctx tokens)
-    else Ast.S (parse_statement ctx tokens)
+      List.map (fun d -> Ast.D d) (parse_declaration ctx tokens)
+    else [ Ast.S (parse_statement ctx tokens) ]
 
   (* Parse "{ { <block-item> } }" without introducing a scope; the caller
      manages the scope (a function body shares its scope with the
@@ -1308,8 +1371,8 @@ module Private = struct
     let rec parse_block_item_loop () =
       if Tok_stream.peek tokens = T.CloseBrace then []
       else
-        let next_block_item = parse_block_item ctx tokens in
-        next_block_item :: parse_block_item_loop ()
+        let items = parse_block_item ctx tokens in
+        items @ parse_block_item_loop ()
     in
     let items = parse_block_item_loop () in
     let _ = expect T.CloseBrace tokens in
@@ -1327,8 +1390,8 @@ module Private = struct
     let rec parse_decl_loop () =
       if Tok_stream.is_empty tokens then []
       else
-        let next_decl = parse_declaration ctx tokens in
-        next_decl :: parse_decl_loop ()
+        let ds = parse_declaration ctx tokens in
+        ds @ parse_decl_loop ()
     in
     let fun_decls = parse_decl_loop () in
     Ast.Program fun_decls

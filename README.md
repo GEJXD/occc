@@ -98,10 +98,13 @@ support file scope declarations and multi-file compilation.
 - top-level declaractions / definitions: include variables and functions
 - block: { ... }
 - `typedef` type aliases and `enum` definitions (file or block scope)
+- comma-separated declarators (`int a, b;`, `int *p, q;`, `typedef int A, B;`),
+  including in `for` headers and struct members; each declarator derives its own
+  type from the shared specifiers and may carry its own initializer
 
 ### unsupported features
 
-Floating-Points, Dynamic Memory Allocation, comma-separated declarators (`int a, b;`), the comma operator, `long long`, `union`, variable-length arrays, anonymous structs/unions, flexible array members, etc.
+Floating-Points, Dynamic Memory Allocation, the comma operator, `long long`, `union`, variable-length arrays, anonymous structs/unions, flexible array members, etc.
 
 ### Literals
 

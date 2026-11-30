@@ -234,19 +234,22 @@ and print_statement (ctx : Context.t) ?(indent = 0) stmt =
       print_indent (indent + 1);
       printf "init = ";
       (match init with
-      | InitDecl { name; init; storage_class; _ } ->
+      | InitDecl ds ->
           printf "\n";
-          print_indent (indent + 2);
-          printf "InitDecl { name = \"%s\"; storage_class = %s; init = " name
-            (string_of_storage_class storage_class);
-          (match init with
-          | Some e ->
-              printf "\n";
-              print_init ctx ~indent:(indent + 3) e;
+          List.iter
+            (fun { name; init; storage_class; _ } ->
               print_indent (indent + 2);
-              printf "}"
-          | None -> printf "None }");
-          printf "\n"
+              printf "InitDecl { name = \"%s\"; storage_class = %s; init = " name
+                (string_of_storage_class storage_class);
+              (match init with
+              | Some e ->
+                  printf "\n";
+                  print_init ctx ~indent:(indent + 3) e;
+                  print_indent (indent + 2);
+                  printf "}"
+              | None -> printf "None }");
+              printf "\n")
+            ds
       | InitExp opt_exp -> (
           match opt_exp with
           | Some e ->
@@ -505,12 +508,16 @@ let rec print_statement_inline (ctx : Context.t) stmt =
   | For { init; condition; post; body; id } ->
       let init_str =
         match init with
-        | InitDecl { name; init; storage_class; _ } -> (
-            let sc_str = string_of_storage_class storage_class in
-            let sc_prefix = if sc_str = "" then "" else sc_str ^ " " in
-            match init with
-            | Some e -> sprintf "%s%s = %s" sc_prefix name (init_inline ctx e)
-            | None -> sprintf "%s%s" sc_prefix name)
+        | InitDecl ds ->
+            String.concat ", "
+              (List.map
+                 (fun { name; init; storage_class; _ } ->
+                   let sc_str = string_of_storage_class storage_class in
+                   let sc_prefix = if sc_str = "" then "" else sc_str ^ " " in
+                   match init with
+                   | Some e -> sprintf "%s%s = %s" sc_prefix name (init_inline ctx e)
+                   | None -> sprintf "%s%s" sc_prefix name)
+                 ds)
         | InitExp (Some e) -> print_exp_inline ctx e
         | InitExp None -> ""
       in

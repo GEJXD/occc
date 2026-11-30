@@ -421,10 +421,17 @@ and typecheck_statement (ctx : Context.t) ~ret_type ?switch_ct stmt =
   | For { init; condition; post; body; id } ->
       let init =
         match init with
-        | InitDecl ({ storage_class = Some _; _ } as vd) ->
-            Ast.error vd.loc
-              "Storage class not permitted on declaration in for loop header"
-        | InitDecl d -> InitDecl (typecheck_local_var_decl ctx d)
+        | InitDecl ds ->
+            InitDecl
+              (List.map
+                 (fun (d : Ast.variable_declaration) ->
+                   (match d.storage_class with
+                   | Some _ ->
+                       Ast.error d.loc
+                         "Storage class not permitted on declaration in for loop header"
+                   | None -> ());
+                   typecheck_local_var_decl ctx d)
+                 ds)
         | InitExp e -> InitExp (Option.map (typecheck_exp ctx) e)
       in
       { it =

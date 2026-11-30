@@ -102,7 +102,7 @@ type variable_declaration = {
 }
 [@@deriving show]
 
-type for_init = InitDecl of variable_declaration | InitExp of exp option
+type for_init = InitDecl of variable_declaration list | InitExp of exp option
 [@@deriving show]
 
 type statement_node =

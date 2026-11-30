@@ -631,7 +631,7 @@ and emit_tacky_for_for_loop (ctx : Context.t) init condition post body id =
   let br_label = break_label id in
   let for_init_instructions =
     match init with
-    | Ast.InitDecl d -> emit_var_declaration ctx d
+    | Ast.InitDecl ds -> List.concat_map (emit_var_declaration ctx) ds
     | Ast.InitExp e -> begin
         match Option.map (emit_tacky_for_exp ctx) e with
         | Some (instrs, _) -> instrs

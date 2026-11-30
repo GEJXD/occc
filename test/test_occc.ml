@@ -1373,6 +1373,28 @@ skip:
        return s + leaf(*p) + b+c+d+e+f+g+h;\n\
        }\n\
        int main(void) { return mid(10) == 255 ? 0 : 1; }\n" );
+    ( "comma_decl",
+      "int putchar(int);\n\
+       int g_a, g_b;\n\
+       int f(void), g(void);\n\
+       typedef int A, B;\n\
+       struct S { int x, y; long z, w; };\n\
+       int f(void) { return 1; }\n\
+       int g(void) { return 2; }\n\
+       int main(void) {\n\
+       int a = 1, b = 2, c;\n\
+       c = a + b;\n\
+       int *p, q;\n\
+       q = 5; p = &q;\n\
+       int arr[3], n;\n\
+       n = 3; arr[0] = 10; arr[1] = 20; arr[2] = 30;\n\
+       A x = 7; B y = 8;\n\
+       struct S s; s.x = 1; s.y = 2; s.z = 3; s.w = 4;\n\
+       int sum = 0;\n\
+       for (int i = 0, j = 10; i < j; i++) sum += 1;\n\
+       g_a = f(); g_b = g();\n\
+       return c + *p + arr[2] + x + y + s.x + s.y + (int)s.z + (int)s.w + sum + g_a + g_b == 76 ? 0 : 1;\n\
+       }\n" );
   ]
 
 (* Helper declarations/definitions injected for specific programs. *)

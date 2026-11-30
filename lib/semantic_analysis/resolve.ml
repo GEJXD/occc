@@ -165,9 +165,15 @@ let resolve_local_var_declaration (ctx : Context.t) id_map (vd : variable_declar
 
 let resolve_for_init (ctx : Context.t) id_map = function
   | InitExp e -> (id_map, InitExp (resolve_optional_exp id_map e))
-  | InitDecl d ->
-      let new_map, resolved_decl = resolve_local_var_declaration ctx id_map d in
-      (new_map, InitDecl resolved_decl)
+  | InitDecl ds ->
+      let new_map, resolved =
+        List.fold_left
+          (fun (m, acc) d ->
+            let m', d' = resolve_local_var_declaration ctx m d in
+            (m', d' :: acc))
+          (id_map, []) ds
+      in
+      (new_map, InitDecl (List.rev resolved))
 
 (* Labels have function scope: collect every label in a function body,
    reject duplicates, and assign each a unique name so labels from different
