@@ -5,4 +5,4 @@ val typecheck : Context.t -> Ast.t -> Ast.t
 val get_type : Context.t -> Ast.exp -> Types.t
 
 (* Look up a member of a defined struct by tag and name. *)
-val struct_member : Context.t -> string -> string -> Types.struct_member option
+val struct_member : Context.t -> loc:Ast.position -> string -> string -> Types.struct_member option

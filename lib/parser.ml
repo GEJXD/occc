@@ -1,3 +1,5 @@
+open Ast
+
 module T = struct
   include Tokens
 end
@@ -388,8 +390,9 @@ module Private = struct
     | _ -> None
 
   let parse_int tokens =
+    let loc = Tok_stream.next_position tokens in
     match Tok_stream.take_token tokens with
-    | T.Constant (v, t) -> Ast.Constant (v, t)
+    | T.Constant (v, t) -> { it = Ast.Constant (v, t); loc }
     | other ->
         raise_error ~pos:(Tok_stream.position tokens)
           ~expected:(Name "a constant") ~actual:other
@@ -817,6 +820,7 @@ module Private = struct
 
   (* <primary> ::= <int> | <string> | <identifier> | "(" <exp> ")" *)
   and parse_primary ctx tokens =
+    let loc = Tok_stream.next_position tokens in
     match Tok_stream.peek tokens with
     | T.Constant _ -> parse_int tokens
     | T.StringLiteral s ->
@@ -829,7 +833,7 @@ module Private = struct
               concat (acc ^ s2)
           | _ -> acc
         in
-        Ast.StringLiteral (concat s)
+        { it = Ast.StringLiteral (concat s); loc }
     | T.Identifier _ ->
         let id = parse_id tokens in
         if Hashtbl.mem enum_consts id then
@@ -850,6 +854,7 @@ module Private = struct
      dereferenced function pointers work). *)
   and parse_postfix ctx tokens =
     let left = parse_primary ctx tokens in
+    let loc = left.loc in
     let rec loop acc =
       match Tok_stream.peek tokens with
       | T.OpenParen ->
@@ -859,26 +864,27 @@ module Private = struct
             else parse_argument_list ctx tokens
           in
           expect T.CloseParen tokens;
-          loop (Ast.FunCall { f = acc; args })
+          loop { it = Ast.FunCall { f = acc; args }; loc }
       | T.DoublePlus ->
           let _ = Tok_stream.take_token tokens in
-          loop (Ast.PostIncr acc)
+          loop { it = Ast.PostIncr acc; loc }
       | T.DoubleHyphen ->
           let _ = Tok_stream.take_token tokens in
-          loop (Ast.PostDecr acc)
+          loop { it = Ast.PostDecr acc; loc }
       | T.OpenBracket ->
           let _ = Tok_stream.take_token tokens in
           let index = parse_exp ctx 0 tokens in
           expect T.CloseBracket tokens;
-          loop (Ast.Deref (Ast.Binary (Ast.Add, acc, index)))
+          let sum = { it = Ast.Binary (Ast.Add, acc, index); loc } in
+          loop { it = Ast.Deref sum; loc }
       | T.Dot ->
           let _ = Tok_stream.take_token tokens in
           let member = parse_id tokens in
-          loop (Ast.Dot (acc, member))
+          loop { it = Ast.Dot (acc, member); loc }
       | T.Arrow ->
           let _ = Tok_stream.take_token tokens in
           let member = parse_id tokens in
-          loop (Ast.Dot (Ast.Deref acc, member))
+          loop { it = Ast.Dot ({ it = Ast.Deref acc; loc }, member); loc }
       | _ -> acc
     in
     loop left
@@ -886,23 +892,24 @@ module Private = struct
   (* <factor> ::= <postfix> | "++" <factor> | "--" <factor> | <unop> <factor>
      | "&" <factor> | "*" <factor> | "sizeof" ... | "(" <type-name> ")" <factor> *)
   and parse_factor ctx tokens =
+    let loc = Tok_stream.next_position tokens in
     match Tok_stream.peek tokens with
     | T.DoublePlus ->
         let _ = Tok_stream.take_token tokens in
-        Ast.PreIncr (parse_factor ctx tokens)
+        { it = Ast.PreIncr (parse_factor ctx tokens); loc }
     | T.DoubleHyphen ->
         let _ = Tok_stream.take_token tokens in
-        Ast.PreDecr (parse_factor ctx tokens)
+        { it = Ast.PreDecr (parse_factor ctx tokens); loc }
     | T.Tilde | T.Hyphen | T.Bang | T.Plus ->
         let opera = parse_unop tokens in
         let inner_exp = parse_factor ctx tokens in
-        Ast.Unary (opera, inner_exp)
+        { it = Ast.Unary (opera, inner_exp); loc }
     | T.Ampersand ->
         let _ = Tok_stream.take_token tokens in
-        Ast.AddrOf (parse_factor ctx tokens)
+        { it = Ast.AddrOf (parse_factor ctx tokens); loc }
     | T.Star ->
         let _ = Tok_stream.take_token tokens in
-        Ast.Deref (parse_factor ctx tokens)
+        { it = Ast.Deref (parse_factor ctx tokens); loc }
     | T.KWSizeof ->
         let _ = Tok_stream.take_token tokens in
         let type_form =
@@ -914,16 +921,16 @@ module Private = struct
           let _ = Tok_stream.take_token tokens in
           let t = parse_type_name ctx tokens in
           expect T.CloseParen tokens;
-          Ast.SizeOfType t
+          { it = Ast.SizeOfType t; loc }
         end
-        else Ast.SizeOfExp (parse_factor ctx tokens)
+        else { it = Ast.SizeOfExp (parse_factor ctx tokens); loc }
     | T.OpenParen -> (
         match Tok_stream.npeek 2 tokens with
         | [ T.OpenParen; spec ] when is_type_specifier spec ->
             let _ = Tok_stream.take_token tokens in
             let t = parse_type_name ctx tokens in
             expect T.CloseParen tokens;
-            Ast.Cast (t, parse_factor ctx tokens)
+            { it = Ast.Cast (t, parse_factor ctx tokens); loc }
         | _ -> parse_postfix ctx tokens)
     | _ -> parse_postfix ctx tokens
 
@@ -951,7 +958,7 @@ module Private = struct
             if next = T.EqualSign then
               let _ = Tok_stream.take_token tokens in
               let right = parse_exp ctx prec tokens in
-              Ast.Assignment (left, right)
+              { it = Ast.Assignment (left, right); loc = left.loc }
             else if next = T.QuestionMark then
               let middle = parse_conditional_middle ctx tokens in
               let right = parse_exp ctx prec tokens in
@@ -965,7 +972,7 @@ module Private = struct
             else
               let operator = parse_binop tokens in
               let right = parse_exp ctx (prec + 1) tokens in
-              Ast.Binary (operator, left, right)
+              { it = Ast.Binary (operator, left, right); loc = left.loc }
           in
           parse_exp_loop result (Tok_stream.peek tokens)
       | _ -> left
@@ -1025,6 +1032,7 @@ module Private = struct
      A struct/enum definition may have no declarator. A typedef declaration
      registers its name as a type alias. *)
   and parse_declaration ctx tokens =
+    let loc = Tok_stream.next_position tokens in
     let specifiers = parse_specifier_list ctx tokens in
     let base_t, storage_class = parse_type_and_storage_class specifiers in
     if Tok_stream.peek tokens = T.Semicolon then begin
@@ -1047,7 +1055,7 @@ module Private = struct
                   def.Types.members
             | None -> []
           in
-          Ast.StructDecl (tag, members)
+          { it = Ast.StructDecl (tag, members); loc }
       | _ -> (
           match
             List.find_opt
@@ -1056,7 +1064,7 @@ module Private = struct
           with
           | Some (EnumSpec (tag, true)) ->
               let _ = Tok_stream.take_token tokens in
-              Ast.EnumDecl tag
+              { it = Ast.EnumDecl tag; loc }
           | _ ->
               raise_error ~pos:(Tok_stream.position tokens)
                 ~expected:(Name "a declarator") ~actual:T.Semicolon)
@@ -1074,7 +1082,7 @@ module Private = struct
       if storage_class = Some Ast.Typedef then begin
         register_typedef name t;
         expect T.Semicolon tokens;
-        Ast.TypedefDecl (name, t)
+        { it = Ast.TypedefDecl (name, t); loc }
       end
       else
         match t with
@@ -1128,12 +1136,12 @@ module Private = struct
             in
             expect T.Semicolon tokens;
             register_var_type name (infer_parser_array_type t init);
-            Ast.VarDecl { name; t; storage_class; init }
+            { it = Ast.VarDecl { name; t; storage_class; init; loc }; loc }
 
   (* <for-init> ::= <variable-declaration> | [ <exp> ] ";" *)
   and parse_for_init ctx tokens =
     if is_specifier (Tok_stream.peek tokens) then
-      match parse_declaration ctx tokens with
+      match (parse_declaration ctx tokens).it with
       | Ast.VarDecl vd -> Ast.InitDecl vd
       | _ ->
           raise
@@ -1144,21 +1152,22 @@ module Private = struct
       Ast.InitExp opt_e
 
   and parse_statement ctx tokens =
+    let loc = Tok_stream.next_position tokens in
     match Tok_stream.peek tokens with
     | T.KWReturn ->
         let _ = expect T.KWReturn tokens in
         if Tok_stream.peek tokens = T.Semicolon then begin
           let _ = Tok_stream.take_token tokens in
-          Ast.Return None
+          { it = Ast.Return None; loc }
         end
         else begin
           let return_val = parse_exp ctx 0 tokens in
           let _ = expect T.Semicolon tokens in
-          Ast.Return (Some return_val)
+          { it = Ast.Return (Some return_val); loc }
         end
     | T.Semicolon ->
         let _ = Tok_stream.take_token tokens in
-        Ast.Null
+        { it = Ast.Null; loc }
     | T.KWIf ->
         let _ = Tok_stream.take_token tokens in
         let _ = expect T.OpenParen tokens in
@@ -1171,23 +1180,23 @@ module Private = struct
             Some (parse_statement ctx tokens)
           else None
         in
-        Ast.If { condition; then_clause; else_clause }
-    | T.OpenBrace -> Ast.Compound (parse_block ctx tokens)
+        { it = Ast.If { condition; then_clause; else_clause }; loc }
+    | T.OpenBrace -> { it = Ast.Compound (parse_block ctx tokens); loc }
     | T.KWBreak ->
         let _ = Tok_stream.take_token tokens in
         let _ = expect T.Semicolon tokens in
-        Ast.Break ""
+        { it = Ast.Break ""; loc }
     | T.KWContinue ->
         let _ = Tok_stream.take_token tokens in
         let _ = expect T.Semicolon tokens in
-        Ast.Continue ""
+        { it = Ast.Continue ""; loc }
     | T.KWWhile ->
         let _ = Tok_stream.take_token tokens in
         let _ = expect T.OpenParen tokens in
         let condition = parse_exp ctx 0 tokens in
         let _ = expect T.CloseParen tokens in
         let body = parse_statement ctx tokens in
-        Ast.While { condition; body; id = "" }
+        { it = Ast.While { condition; body; id = "" }; loc }
     | T.KWDo ->
         let _ = Tok_stream.take_token tokens in
         let body = parse_statement ctx tokens in
@@ -1196,7 +1205,7 @@ module Private = struct
         let condition = parse_exp ctx 0 tokens in
         let _ = expect T.CloseParen tokens in
         let _ = expect T.Semicolon tokens in
-        Ast.DoWhile { body; condition; id = "" }
+        { it = Ast.DoWhile { body; condition; id = "" }; loc }
     | T.KWFor ->
         let _ = Tok_stream.take_token tokens in
         let _ = expect T.OpenParen tokens in
@@ -1207,12 +1216,12 @@ module Private = struct
         let post = parse_optional_exp ctx T.CloseParen tokens in
         let body = parse_statement ctx tokens in
         pop_scope ();
-        Ast.For { init; condition; post; body; id = "" }
+        { it = Ast.For { init; condition; post; body; id = "" }; loc }
     | T.KWGoto ->
         let _ = Tok_stream.take_token tokens in
         let target = parse_id tokens in
         let _ = expect T.Semicolon tokens in
-        Ast.Goto target
+        { it = Ast.Goto target; loc }
     | T.KWSwitch ->
         let _ = Tok_stream.take_token tokens in
         let _ = expect T.OpenParen tokens in
@@ -1225,21 +1234,21 @@ module Private = struct
         let value = parse_exp ctx 0 tokens in
         let _ = expect T.Colon tokens in
         let body = parse_statement ctx tokens in
-        Ast.Case (value, body)
+        { it = Ast.Case (value, body); loc }
     | T.KWDefault ->
         let _ = Tok_stream.take_token tokens in
         let _ = expect T.Colon tokens in
-        Ast.Default (parse_statement ctx tokens)
+        { it = Ast.Default (parse_statement ctx tokens); loc }
     | _ -> (
         match Tok_stream.npeek 2 tokens with
         | [ T.Identifier name; T.Colon ] ->
             let _ = Tok_stream.take_token tokens in
             let _ = Tok_stream.take_token tokens in
-            Ast.Label (name, parse_statement ctx tokens)
+            { it = Ast.Label (name, parse_statement ctx tokens); loc }
         | _ ->
             let exp = parse_exp ctx 0 tokens in
             let _ = expect T.Semicolon tokens in
-            Ast.Expression exp)
+            { it = Ast.Expression exp; loc })
 
   and parse_block_item ctx tokens =
     if is_specifier (Tok_stream.peek tokens) then

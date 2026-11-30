@@ -71,7 +71,8 @@ let eval_binop tbl op a b t =
   | Ast.GreaterThan -> Some (cmp ( > ))
   | Ast.GreaterOrEqual -> Some (cmp ( >= ))
 
-let rec eval ?(type_of : Ast.exp -> Types.t option = fun _ -> None) tbl = function
+let rec eval ?(type_of : Ast.exp -> Types.t option = fun _ -> None) tbl (e : Ast.exp) =
+  match e.it with
   | Ast.Constant (v, t) -> Some (v, t)
   | Ast.Cast (t, e) ->
       Option.map (fun (v, _) -> (Types.normalize t v, t)) (eval ~type_of tbl e)

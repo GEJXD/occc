@@ -175,9 +175,9 @@ every value on the stack (useful for debugging).
 
 ### Diagnostics
 
-Lexing and parsing errors report `file:line:column` against the original source
-(gcc `-E` line markers are tracked). Semantic errors name the offending
-identifier/label.
+Lexing, parsing, and semantic errors all report `file:line:column` against the
+original source (gcc `-E` line markers are tracked). Semantic errors also name
+the offending identifier/label.
 
 
 ### Example source

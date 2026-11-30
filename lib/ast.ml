@@ -1,3 +1,24 @@
+(* Source locations. Every AST node carries the position where it began in the
+   source so semantic diagnostics can report file:line:column. *)
+type position = Lexing.position
+
+let pp_position fmt (p : position) =
+  if p <> Lexing.dummy_pos then
+    Format.fprintf fmt "%s:%d:%d" p.Lexing.pos_fname p.Lexing.pos_lnum
+      (p.Lexing.pos_cnum - p.Lexing.pos_bol + 1)
+  else Format.fprintf fmt "<unknown>"
+
+let show_position p = Format.asprintf "%a" pp_position p
+
+type 'a located = { it : 'a; loc : position } [@@deriving show]
+
+let string_of_pos p = show_position p
+
+(* Raise a semantic error located at [loc]. Stays a [Failure] so existing
+   handlers (the driver and the test suite) keep working; the message is
+   prefixed with file:line:column. *)
+let error loc msg = failwith (show_position loc ^ ": " ^ msg)
+
 type unary_operator = Complement | Negate | Not | Plus [@@deriving show]
 
 type binary_operator =
@@ -36,7 +57,7 @@ type compound_operator =
 
 (* the exp type here are defined recursively, means that we should recursively
    parse the inner exp *)
-type exp =
+type exp_node =
   | Constant of Int64.t * Types.t
   (* inserted by the type checker: convert inner expression to target type *)
   | Cast of Types.t * exp
@@ -61,6 +82,8 @@ type exp =
   | PostDecr of exp
 [@@deriving show]
 
+and exp = exp_node located [@@deriving show]
+
 type storage_class = Static | Extern | Typedef [@@deriving show]
 
 (* Initializers: a single expression, or a brace-enclosed list for aggregates
@@ -75,13 +98,14 @@ type variable_declaration = {
   t : Types.t;
   init : init option;
   storage_class : storage_class option;
+  loc : position;
 }
 [@@deriving show]
 
 type for_init = InitDecl of variable_declaration | InitExp of exp option
 [@@deriving show]
 
-type statement =
+type statement_node =
   | Return of exp option (* None: return; in a void function *)
   | Expression of exp
   | If of {
@@ -118,6 +142,7 @@ type statement =
   | Null (* a single semicolon, means do nothing *)
 [@@deriving show]
 
+and statement = statement_node located [@@deriving show]
 and block_item = S of statement | D of declaration [@@deriving show]
 and block = Block of block_item list [@@deriving show]
 
@@ -127,10 +152,11 @@ and function_declaration = {
   params : (string * Types.t) list;
   body : block option;
   storage_class : storage_class option;
+  loc : position;
 }
 [@@deriving show]
 
-and declaration =
+and declaration_node =
   | FunDecl of function_declaration
   | VarDecl of variable_declaration
   | StructDecl of string * (string * Types.t) list
@@ -139,5 +165,7 @@ and declaration =
   (* an enum definition with no declarator; constants registered by parser *)
   | EnumDecl of string option
 [@@deriving show]
+
+and declaration = declaration_node located [@@deriving show]
 
 type t = Program of declaration list [@@deriving show]

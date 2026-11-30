@@ -58,7 +58,7 @@ let print_compound_operator op =
 
 let rec print_exp (ctx : Context.t) ?(indent = 0) exp =
   print_indent indent;
-  match exp with
+  match exp.it with
   | Constant (n, t) -> printf "Constant(%Ld:%s)\n" n (Types.to_string ctx.types t)
   | Cast (t, e) ->
       printf "Cast(%s,\n" (Types.to_string ctx.types t);
@@ -164,7 +164,7 @@ let rec print_exp (ctx : Context.t) ?(indent = 0) exp =
 
 and print_statement (ctx : Context.t) ?(indent = 0) stmt =
   print_indent indent;
-  match stmt with
+  match stmt.it with
   | Return exp ->
       printf "Return(\n";
       (match exp with
@@ -328,8 +328,8 @@ and print_init (ctx : Context.t) ?(indent = 0) init =
 
 and print_declaration (ctx : Context.t) ?(indent = 0) decl =
   print_indent indent;
-  match decl with
-  | VarDecl { name; t; init; storage_class } ->
+  match decl.it with
+  | VarDecl { name; t; init; storage_class; _ } ->
       printf "VarDecl {\n";
       print_indent (indent + 1);
       printf "name = \"%s\";\n" name;
@@ -346,7 +346,7 @@ and print_declaration (ctx : Context.t) ?(indent = 0) decl =
       | None -> printf "None\n");
       print_indent indent;
       printf "}\n"
-  | FunDecl { name; ret_type; params; body; storage_class } ->
+  | FunDecl { name; ret_type; params; body; storage_class; _ } ->
       printf "FunDecl {\n";
       print_indent (indent + 1);
       printf "name = \"%s\";\n" name;
@@ -414,7 +414,7 @@ let print_program (ctx : Context.t) prog =
 (* ========== Inline Printing (for debugging) ========== *)
 
 let rec print_exp_inline (ctx : Context.t) exp =
-  match exp with
+  match exp.it with
   | Constant (n, _) -> sprintf "%Ld" n
   | Cast (t, e) -> sprintf "(%s)%s" (Types.to_string ctx.types t) (print_exp_inline ctx e)
   | Var name -> name
@@ -455,7 +455,7 @@ let rec init_inline (ctx : Context.t) init =
       sprintf "{%s}" (String.concat ", " (List.map (init_inline ctx) inits))
 
 let rec print_statement_inline (ctx : Context.t) stmt =
-  match stmt with
+  match stmt.it with
   | Return e -> (
       match e with
       | Some e -> sprintf "return %s;" (print_exp_inline ctx e)
@@ -475,7 +475,7 @@ let rec print_statement_inline (ctx : Context.t) stmt =
           (function
             | S s -> print_statement_inline ctx s
             | D decl -> (
-                match decl with
+                match decl.it with
                 | VarDecl { name; init; storage_class; _ } -> (
                     let sc_str = string_of_storage_class storage_class in
                     let sc_prefix = if sc_str = "" then "" else sc_str ^ " " in
