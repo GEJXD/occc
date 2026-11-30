@@ -44,11 +44,10 @@ let mode_name (opt, regalloc) =
 
 (* Compile [src] with occc in the given mode; return the executable path. *)
 let occc_exe src (opt, regalloc) =
-  Settings.platform := Settings.Linux;
-  Settings.debug := false;
-  Settings.opt_level := opt;
-  Settings.regalloc := regalloc;
-  Compile.compile Settings.Executable src;
+  let settings =
+    { Settings.platform = Settings.Linux; debug = false; opt_level = opt; regalloc }
+  in
+  Compile.compile ~settings Settings.Executable src;
   let asm = Filename.chop_extension src ^ ".s" in
   let exe = Filename.chop_extension src ^ ".occc.exe" in
   let _, code = run_capture "gcc" [ asm; "-o"; exe ] in
@@ -1997,10 +1996,14 @@ let write_file path content =
 let read_file path = In_channel.with_open_text path In_channel.input_all
 
 let test_driver _ =
-  Settings.platform := Settings.Linux;
-  Settings.debug := false;
-  Settings.opt_level := 0;
-  Settings.regalloc := true;
+  let settings =
+    {
+      Settings.platform = Settings.Linux;
+      debug = false;
+      opt_level = 0;
+      regalloc = true;
+    }
+  in
   let source = "int main(void){ return 0; }\n" in
   (* Executable: sibling .i/.s/.o sentinels survive; no stray intermediates. *)
   with_temp_dir (fun dir ->
@@ -2010,7 +2013,7 @@ let test_driver _ =
       write_file (Filename.concat dir "foo.s") "USER-S\n";
       write_file (Filename.concat dir "foo.o") "USER-O\n";
       let exe = Filename.concat dir "prog" in
-      Driver.compile_files Settings.Executable (Some exe) [ src ];
+      Driver.compile_files ~settings Settings.Executable (Some exe) [ src ];
       assert_equal ~msg:"foo.i preserved" "USER-I\n"
         (read_file (Filename.concat dir "foo.i"));
       assert_equal ~msg:"foo.s preserved" "USER-S\n"
@@ -2032,7 +2035,7 @@ let test_driver _ =
       write_file src source;
       write_file (Filename.concat dir "foo.s") "USER-S\n";
       let dst = Filename.concat dir "out.s" in
-      Driver.compile_files Settings.Assembly (Some dst) [ src ];
+      Driver.compile_files ~settings Settings.Assembly (Some dst) [ src ];
       assert_bool "out.s produced" (Sys.file_exists dst);
       assert_equal ~msg:"sibling foo.s preserved" "USER-S\n"
         (read_file (Filename.concat dir "foo.s")));
@@ -2040,7 +2043,7 @@ let test_driver _ =
   with_temp_dir (fun dir ->
       let src = Filename.concat dir "foo.c" in
       write_file src source;
-      Driver.compile_files Settings.Obj None [ src ];
+      Driver.compile_files ~settings Settings.Obj None [ src ];
       assert_bool "foo.o produced"
         (Sys.file_exists (Filename.concat dir "foo.o")))
 

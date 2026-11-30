@@ -75,7 +75,7 @@ let with_file src f =
   | Invalid_argument msg -> failwith (src ^ ": internal error: " ^ msg)
   | Sys_error msg -> failwith (src ^ ": " ^ msg)
 
-let compile_files stage output files =
+let compile_files ?(settings = Settings.default) stage output files =
   if files = [] then failwith "no input files";
   let single = List.length files = 1 in
   let cc = cc () in
@@ -96,12 +96,12 @@ let compile_files stage output files =
       (* In debug mode keep outputs next to the source so dumps persist;
          otherwise everything stays in the temporary directory. *)
       let output_base src preprocessed =
-        if !Settings.debug then src else preprocessed
+        if settings.debug then src else preprocessed
       in
       let asm_of src =
         let p = preprocess src in
         let base = output_base src p in
-        Compile.compile ~base Settings.Assembly p;
+        Compile.compile ~base ~settings Settings.Assembly p;
         Filename.chop_extension base ^ ".s"
       in
       match stage with
@@ -144,5 +144,5 @@ let compile_files stage output files =
           List.iter
             (fun src -> with_file src (fun () ->
               let p = preprocess src in
-              Compile.compile ~base:(output_base src p) stage p))
+              Compile.compile ~base:(output_base src p) ~settings stage p))
             files)

@@ -544,7 +544,7 @@ let convert_instruction (ctx : Context.t) ~sret ~magic = function
             else not (is_pow2_bits d)
           in
           (match src2 with
-          | Tacky.Constant (d, _) when !Settings.opt_level >= 1 && magic_ok d ->
+          | Tacky.Constant (d, _) when ctx.settings.opt_level >= 1 && magic_ok d ->
               magic_divide ctx ~magic ~signed size width asm_src1 asm_dst d op
           | _ ->
               let result_reg =

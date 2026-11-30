@@ -24,11 +24,10 @@ let do_compile target debug opt_level no_regalloc stage output files =
   let target =
     match target with Some t -> t | None -> Lazy.force current_platform
   in
-  Settings.platform := target;
-  Settings.debug := debug;
-  Settings.opt_level := opt_level;
-  Settings.regalloc := not no_regalloc;
-  Driver.compile_files stage output files
+  let settings =
+    { Settings.platform = target; debug; opt_level; regalloc = not no_regalloc }
+  in
+  Driver.compile_files ~settings stage output files
 
 let driver target debug opt_level no_regalloc stage output files =
   try do_compile target debug opt_level no_regalloc stage output files with

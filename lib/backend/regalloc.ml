@@ -372,7 +372,7 @@ let allocate_program (ctx : Context.t) ?dump_prefix (Program top_levels) =
          | Function f ->
              let dot =
                match dump_prefix with
-               | Some prefix when !Settings.debug ->
+               | Some prefix when ctx.settings.debug ->
                    Some
                      (Filename.chop_extension prefix ^ "." ^ f.name
                     ^ ".regalloc.dot")

@@ -3,4 +3,4 @@
    clobbered. Honors $CC (default gcc). *)
 
 val cc : unit -> string
-val compile_files : Settings.stage -> string option -> string list -> unit
+val compile_files : ?settings:Settings.t -> Settings.stage -> string option -> string list -> unit

@@ -10,11 +10,15 @@ type stage =
 
 type target = OS_X | Linux
 
-let platform = ref OS_X (* default to OS X *)
-let debug = ref false
+(* Per-compilation options, owned by the caller (see Context). No global state:
+   each translation unit carries its own settings, so concurrent compilations
+   may use different optimization levels / targets. *)
+type t = {
+  platform : target;
+  debug : bool;
+  opt_level : int; (* 0 = none, 1 = TACKY optimizations *)
+  regalloc : bool; (* false = keep every value on the stack *)
+}
 
-(* Optimization level: 0 = none, 1 = TACKY optimizations. *)
-let opt_level = ref 0
-
-(* Whether to run register allocation (false = everything on the stack). *)
-let regalloc = ref true
+let default =
+  { platform = OS_X; debug = false; opt_level = 0; regalloc = true }

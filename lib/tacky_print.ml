@@ -114,7 +114,7 @@ let pp_program (ctx : Context.t) out (Program tls) =
   Format.pp_print_newline out () (* flush *)
 
 let debug_print_tacky (ctx : Context.t) src_filename tacky_prog =
-  if !Settings.debug then (
+  if ctx.settings.debug then (
     let tacky_file = Filename.chop_extension src_filename ^ ".debug.tacky" in
     let chan = open_out tacky_file in
     let formatter = Format.formatter_of_out_channel chan in

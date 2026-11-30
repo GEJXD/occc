@@ -1,6 +1,6 @@
-(* Pipeline stage and target selectors, plus the global compilation options.
-   These are set once by the driver before a compilation and read by the
-   passes; they are not thread-safe. *)
+(* Pipeline stage and target selectors, plus per-compilation options. Options
+   are an explicit record owned by Context (no global state); the driver builds
+   one per invocation and threads it through the passes. *)
 
 type stage =
   | Lex
@@ -14,7 +14,11 @@ type stage =
 
 type target = OS_X | Linux
 
-val platform : target ref
-val debug : bool ref
-val opt_level : int ref (* 0 = none, 1 = TACKY optimizations *)
-val regalloc : bool ref (* false = keep every value on the stack *)
+type t = {
+  platform : target;
+  debug : bool;
+  opt_level : int; (* 0 = none, 1 = TACKY optimizations *)
+  regalloc : bool; (* false = keep every value on the stack *)
+}
+
+val default : t

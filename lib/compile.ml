@@ -3,9 +3,9 @@ let read_source src_file =
 
 let run_lex src_file source = Lexer.lexer ~file:src_file source
 
-let run_parse ctx tokens =
+let run_parse (ctx : Context.t) tokens =
   let ast = Parser.parser ctx tokens in
-  if !Settings.debug then Ast_print.print_program ctx ast;
+  if ctx.settings.debug then Ast_print.print_program ctx ast;
   ast
 
 let run_validate ctx ast =
@@ -18,16 +18,16 @@ let run_tacky ctx base ast =
   Tacky_print.debug_print_tacky ctx base tacky;
   tacky
 
-let run_codegen ctx base tacky =
+let run_codegen (ctx : Context.t) base tacky =
   let tacky =
-    if !Settings.opt_level >= 1 then Tacky_opt.optimize_program ctx tacky
+    if ctx.settings.opt_level >= 1 then Tacky_opt.optimize_program ctx tacky
     else tacky
   in
   let asm = Codegen.codegen ctx tacky in
-  if !Settings.debug then
+  if ctx.settings.debug then
     Emit.emit ctx (Filename.chop_extension base ^ ".prealloc.debug.s") asm;
   let asm =
-    if !Settings.regalloc then
+    if ctx.settings.regalloc then
       Regalloc.allocate_program ctx ~dump_prefix:base asm
     else asm
   in
@@ -35,11 +35,11 @@ let run_codegen ctx base tacky =
   let asm = Instruction_fixup.fixup_program asm in
   let asm = Peephole.optimize_program asm in
   let asm = Instruction_fixup.layout_frame_program ctx asm in
-  if !Settings.debug then
+  if ctx.settings.debug then
     Emit.emit ctx (Filename.chop_extension base ^ ".postalloc.debug.s") asm;
   asm
 
-let emit_assembly ctx base asm =
+let emit_assembly (ctx : Context.t) base asm =
   let asm_filename = Filename.chop_extension base ^ ".s" in
   Emit.emit ctx asm_filename asm
 
@@ -67,21 +67,21 @@ let required_rank = function
   | Settings.Codegen | Settings.Assembly | Settings.Obj | Settings.Executable ->
       4
 
-let advance ctx base = function
+let advance (ctx : Context.t) base = function
   | After_lex tokens -> After_parse (run_parse ctx tokens)
   | After_parse ast -> After_validate (run_validate ctx ast)
   | After_validate ast -> After_tacky (run_tacky ctx base ast)
   | After_tacky tacky -> After_codegen (run_codegen ctx base tacky)
   | After_codegen _ -> assert false
 
-let rec run_until ctx target base state =
+let rec run_until (ctx : Context.t) target base state =
   if state_rank state >= required_rank target then state
   else run_until ctx target base (advance ctx base state)
 
-let compile ?base stage src_file =
+let compile ?base ?(settings = Settings.default) stage src_file =
   let base = Option.value base ~default:src_file in
   (* each source file is its own translation unit, with its own context *)
-  let ctx = Context.create () in
+  let ctx = Context.create ~settings () in
   let state =
     run_until ctx stage base
       (After_lex (run_lex base (read_source src_file)))
