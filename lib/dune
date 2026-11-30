@@ -17,6 +17,7 @@
   settings
   compile
   driver
+  context
   const_eval
   ast
   ast_print

@@ -79,10 +79,7 @@ let rec run_until target base state =
 let compile ?base stage src_file =
   let base = Option.value base ~default:src_file in
   (* each source file is its own translation unit *)
-  Symbols.reset ();
-  Unique_ids.reset ();
-  Types.reset_structs ();
-  Typecheck.reset ();
+  Context.reset ();
   let state =
     run_until stage base
       (After_lex (run_lex base (read_source src_file)))

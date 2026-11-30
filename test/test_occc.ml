@@ -1906,6 +1906,28 @@ let test_driver _ =
       assert_bool "foo.o produced"
         (Sys.file_exists (Filename.concat dir "foo.o")))
 
+(* ---------- context: centralized reset and scoped isolation ---------- *)
+
+let test_context _ =
+  Symbols.add_automatic_var "leak" ~t:Types.Int;
+  Context.reset ();
+  assert_bool "reset clears symbols" (Symbols.get_opt "leak" = None);
+  let inner_saw =
+    Context.with_fresh (fun () ->
+        Symbols.add_automatic_var "inner" ~t:Types.Int;
+        Symbols.get_opt "inner" <> None)
+  in
+  assert_bool "with_fresh inner sees symbol" inner_saw;
+  assert_bool "with_fresh leaves clean state" (Symbols.get_opt "inner" = None);
+  let nested =
+    Context.with_fresh (fun () ->
+        Context.with_fresh (fun () ->
+            Symbols.add_automatic_var "deep" ~t:Types.Int;
+            Symbols.get_opt "deep" <> None))
+  in
+  assert_bool "nested with_fresh" nested;
+  assert_bool "nested leaves clean" (Symbols.get_opt "deep" = None)
+
 (* ---------- suite ---------- *)
 
 let () =
@@ -1922,4 +1944,5 @@ let () =
            "lexer_types" >:: test_lexer_types;
            "type_errors" >:: test_type_errors;
            "driver" >:: test_driver;
+           "context" >:: test_context;
          ])
