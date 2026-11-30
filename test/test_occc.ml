@@ -1273,6 +1273,17 @@ skip:
     nl();
     return 0;
 |} );
+    ( "inline_address_taken",
+      prog
+        {|
+    print_int(take_addr(4));
+    print_int(take_param(7));
+    print_int(take_addr(0));
+    print_int(take_param(-2));
+    print_int(take_through_ptr());
+    nl();
+    return 0;
+|} );
     ( "sra_local",
       wide_prog
         {|
@@ -1300,6 +1311,10 @@ let extra_decls =
       "static int counter = 0;\n\
        int tick(int x) { counter = counter + 1; if (x > 10) return x * 2; return x + counter; }\n\
        int sum_to(int n) { int s = 0; for (int i = 0; i < n; i++) s += tick(i); return s; }\n" );
+    ( "inline_address_taken",
+      "int take_addr(int u) { int m = 5; int *ip = &m; *ip += u; return m; }\n\
+       int take_param(int x) { int *p = &x; *p += 3; return x; }\n\
+       int take_through_ptr(void) { int a = 1; int b = 2; int *p = &a; int **pp = &p; **pp = 10; p = &b; *p = 20; return a + b; }\n" );
     ( "recursion",
       "int fib(int n) { if (n < 2) return n; return fib(n-1) + fib(n-2); }\n" );
     ( "many_args",

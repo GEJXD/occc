@@ -1135,6 +1135,9 @@ let inline_functions top_levels =
           | Some n -> n
           | None ->
               let n = make_temp t in
+              (* The clone must stay memory-backed like the original: its
+                 address may be taken and stored through in the inlined body. *)
+              if Symbols.is_address_taken x then Symbols.mark_address_taken n;
               rmap := StringMap.add x n !rmap;
               n)
       | _ -> x
