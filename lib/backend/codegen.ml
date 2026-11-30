@@ -141,24 +141,26 @@ let rec unsigned_magic w num_bits d =
 
 (* Magic constants are materialized once per function into a pseudoregister
    (kept in a register by allocation) rather than rematerialized per divide. *)
-let magic_consts : (operand_size * Int64.t, string) Hashtbl.t = Hashtbl.create 8
-let magic_const_loads : Assembly.instruction list ref = ref []
+type magic_state = {
+  consts : (operand_size * Int64.t, string) Hashtbl.t;
+  loads : Assembly.instruction list ref;
+}
 
-let magic_const_pseudo size m =
-  match Hashtbl.find_opt magic_consts (size, m) with
+let magic_const_pseudo magic size m =
+  match Hashtbl.find_opt magic.consts (size, m) with
   | Some p -> p
   | None ->
       let t = if size = Assembly.Quadword then Types.Long else Types.Int in
       let p = Unique_ids.make_named_temporary "magic" in
       Symbols.add_automatic_var p ~t;
-      Hashtbl.replace magic_consts (size, m) p;
-      magic_const_loads :=
-        Assembly.Mov (size, Assembly.Imm m, Assembly.Pseudo p) :: !magic_const_loads;
+      Hashtbl.replace magic.consts (size, m) p;
+      magic.loads :=
+        Assembly.Mov (size, Assembly.Imm m, Assembly.Pseudo p) :: !(magic.loads);
       p
 
 (* Emit n/d or n%d for constant d using high-half multiplies instead of idiv.
    The quotient lands in DX; remainder is n - q*d. *)
-let magic_divide ~signed size width n dst d op =
+let magic_divide ~magic ~signed size width n dst d op =
   let open Assembly in
   let finish q =
     if op = Tacky.Divide then q @ [ Mov (size, Reg DX, dst) ]
@@ -180,7 +182,7 @@ let magic_divide ~signed size width n dst d op =
       else []
     in
     let q =
-      [ Mov (size, n, Reg AX); MulHigh (size, Pseudo (magic_const_pseudo size m)) ]
+      [ Mov (size, n, Reg AX); MulHigh (size, Pseudo (magic_const_pseudo magic size m)) ]
       @ addback
       @ (if s > 0 then
            [ Binary { op = Sar; size; src = Imm (Int64.of_int s); dst = Reg DX } ]
@@ -219,7 +221,7 @@ let magic_divide ~signed size width n dst d op =
     in
     let q =
       pre_instrs @ incr_instrs
-      @ [ Mov (size, n2, Reg AX); UMulHigh (size, Pseudo (magic_const_pseudo size m)) ]
+      @ [ Mov (size, n2, Reg AX); UMulHigh (size, Pseudo (magic_const_pseudo magic size m)) ]
       @
       if post > 0 then
         [ Binary { op = Shr; size; src = Imm (Int64.of_int post); dst = Reg DX } ]
@@ -231,7 +233,6 @@ let magic_divide ~signed size width n dst d op =
    A struct <= 16 bytes is passed/returned in 1-2 eightbyte registers; larger
    structs go on the stack and are returned via a hidden sret pointer. Struct
    bytes are reached with lea + offset since operands carry no displacement. *)
-let current_sret = ref None
 
 let reg_of_idx i = List.nth param_passing_regs i
 
@@ -404,11 +405,11 @@ let convert_function_call f args dst =
   else if ret_t = Types.Void then instructions
   else instructions @ [ Mov (size_of_val dst, Reg AX, convert_val dst) ]
 
-let convert_instruction = function
+let convert_instruction ~sret ~magic = function
   | Tacky.Copy { src; dst } ->
       Assembly.[ Mov (size_of_val dst, convert_val src, convert_val dst) ]
   | Tacky.Return None -> (
-      match !current_sret with
+      match sret with
       | Some sret_name -> [ Mov (Quadword, Pseudo sret_name, Reg AX); Ret ]
       | None -> [ Ret ])
   | Tacky.Return (Some tacky_val) ->
@@ -416,7 +417,7 @@ let convert_instruction = function
       if Types.is_structure t then
         let size = Types.size t in
         if size > 16 then
-          match !current_sret with
+          match sret with
           | Some sret_name ->
               [ Mov (Quadword, Pseudo sret_name, Reg R11); Lea (convert_val tacky_val, Reg R10) ]
               @ copy_chunks size
@@ -544,7 +545,7 @@ let convert_instruction = function
           in
           (match src2 with
           | Tacky.Constant (d, _) when !Settings.opt_level >= 1 && magic_ok d ->
-              magic_divide ~signed size width asm_src1 asm_dst d op
+              magic_divide ~magic ~signed size width asm_src1 asm_dst d op
           | _ ->
               let result_reg =
                 if op = Tacky.Divide then Assembly.AX else Assembly.DX
@@ -665,20 +666,16 @@ let convert_top_level = function
         if Types.is_structure ret_t && Types.size ret_t > 16 then begin
           let sret_name = name ^ ".sret" in
           Symbols.add_automatic_var sret_name ~t:(Types.Pointer ret_t);
-          current_sret := Some sret_name;
           Some sret_name
         end
-        else begin
-          current_sret := None;
-          None
-        end
+        else None
       in
-      Hashtbl.reset magic_consts;
-      magic_const_loads := [];
+      let magic = { consts = Hashtbl.create 8; loads = ref [] } in
       let instructions =
-        pass_params ~sret params @ List.concat_map convert_instruction body
+        pass_params ~sret params
+        @ List.concat_map (convert_instruction ~sret ~magic) body
       in
-      let instructions = List.rev !magic_const_loads @ instructions in
+      let instructions = List.rev !(magic.loads) @ instructions in
       Assembly.Function { name; global; instructions }
   | Tacky.StaticVariable { name; global; t; init } ->
       Assembly.StaticVariable { name; global; t; init }
