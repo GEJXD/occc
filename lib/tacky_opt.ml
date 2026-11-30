@@ -495,6 +495,100 @@ let eliminate_unreachable body =
   in
   loop body
 
+(* ---- Loop rotation ----
+   A top-tested loop whose guard is a single comparison becomes bottom-tested,
+   removing the unconditional back-jump (one branch per iteration). *)
+
+let instr_uses v instr =
+  let has = function Var x -> x = v | Constant _ -> false in
+  match instr with
+  | Return o -> Option.fold ~none:false ~some:has o
+  | Unary { src; _ } -> has src
+  | Binary { src1; src2; _ } -> has src1 || has src2
+  | Copy { src; _ } -> has src
+  | SignExtend { src; _ } | ZeroExtend { src; _ } | Truncate { src; _ } -> has src
+  | AddrOf { src; _ } -> src = v
+  | Load { src; _ } -> has src
+  | Store { src; dst } -> has src || has dst
+  | AddPtr { ptr; index; _ } -> has ptr || has index
+  | FunCall { f; args; _ } -> has f || List.exists has args
+  | JumpIfZero (x, _) | JumpIfNotZero (x, _) -> has x
+  | _ -> false
+
+let rotate_loops body =
+  let arr = Array.of_list body in
+  let n = Array.length arr in
+  let refs_to l =
+    Array.fold_left
+      (fun acc ins ->
+        match ins with
+        | Jump l' | JumpIfZero (_, l') | JumpIfNotZero (_, l') when l' = l -> acc + 1
+        | _ -> acc)
+      0 arr
+  in
+  let candidate i top cmp t bl exit_zero =
+    let rec findj j =
+      if j + 1 >= n then None
+      else
+        match (arr.(j), arr.(j + 1)) with
+        | Jump l, Label bl' when l = top && bl' = bl -> Some j
+        | _ -> findj (j + 1)
+    in
+    match findj (i + 3) with
+    | None -> None
+    | Some j ->
+        let used_elsewhere =
+          let rec chk k =
+            if k >= n then false
+            else if k = i + 1 || k = i + 2 then chk (k + 1)
+            else if instr_uses t arr.(k) then true
+            else chk (k + 1)
+          in
+          chk 0
+        in
+        if used_elsewhere || refs_to top <> 1 then None
+        else Some (i, j, cmp, bl, exit_zero)
+  in
+  let rec scan i =
+    if i + 2 >= n then None
+    else
+      match (arr.(i), arr.(i + 1), arr.(i + 2)) with
+      | Label top, (Binary { op; dst = Var t; _ } as cmp), JumpIfZero (Var t', bl)
+        when t' = t && is_comparison op -> (
+          match candidate i top cmp t bl true with
+          | Some r -> Some r
+          | None -> scan (i + 1))
+      | Label top, (Binary { op; dst = Var t; _ } as cmp), JumpIfNotZero (Var t', bl)
+        when t' = t && is_comparison op -> (
+          match candidate i top cmp t bl false with
+          | Some r -> Some r
+          | None -> scan (i + 1))
+      | _ -> scan (i + 1)
+  in
+  match scan 0 with
+  | None -> body
+  | Some (i, j, cmp, bl, exit_zero) ->
+      let op, src1, src2 =
+        match cmp with
+        | Binary { op; src1; src2; _ } -> (op, src1, src2)
+        | _ -> failwith "Internal error: rotate guard"
+      in
+      let t2 = make_temp Types.Int in
+      let top = match arr.(i) with Label l -> l | _ -> failwith "Internal error" in
+      let bottom =
+        [
+          Binary { op; src1; src2; dst = Var t2 };
+          (if exit_zero then JumpIfNotZero (Var t2, top)
+           else JumpIfZero (Var t2, top));
+          Label bl;
+        ]
+      in
+      let prefix = Array.sub arr 0 i |> Array.to_list in
+      let guard = [ cmp; arr.(i + 2); Label top ] in
+      let body_seg = Array.sub arr (i + 3) (j - i - 3) |> Array.to_list in
+      let rest = Array.sub arr (j + 2) (n - j - 2) |> Array.to_list in
+      prefix @ guard @ body_seg @ bottom @ rest
+
 (* ---- Dead store elimination (backward liveness) ---- *)
 
 let eliminate_dead_stores body =
@@ -949,6 +1043,7 @@ let optimize_body body =
       |> simplify_algebra
       |> propagate_copies
       |> eliminate_redundant
+      |> rotate_loops
       |> thread_jumps
       |> eliminate_unreachable
       |> eliminate_dead_stores
