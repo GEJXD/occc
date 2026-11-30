@@ -139,6 +139,23 @@ let rec unsigned_magic w num_bits d =
     let m, _, post, _ = unsigned_magic w (num_bits - !pre) !sd in
     (m, !pre, post, false)
 
+(* Magic constants are materialized once per function into a pseudoregister
+   (kept in a register by allocation) rather than rematerialized per divide. *)
+let magic_consts : (operand_size * Int64.t, string) Hashtbl.t = Hashtbl.create 8
+let magic_const_loads : Assembly.instruction list ref = ref []
+
+let magic_const_pseudo size m =
+  match Hashtbl.find_opt magic_consts (size, m) with
+  | Some p -> p
+  | None ->
+      let t = if size = Assembly.Quadword then Types.Long else Types.Int in
+      let p = Unique_ids.make_named_temporary "magic" in
+      Symbols.add_automatic_var p ~t;
+      Hashtbl.replace magic_consts (size, m) p;
+      magic_const_loads :=
+        Assembly.Mov (size, Assembly.Imm m, Assembly.Pseudo p) :: !magic_const_loads;
+      p
+
 (* Emit n/d or n%d for constant d using high-half multiplies instead of idiv.
    The quotient lands in DX; remainder is n - q*d. *)
 let magic_divide ~signed size width n dst d op =
@@ -163,7 +180,7 @@ let magic_divide ~signed size width n dst d op =
       else []
     in
     let q =
-      [ Mov (size, n, Reg AX); MulHigh (size, Imm m) ]
+      [ Mov (size, n, Reg AX); MulHigh (size, Pseudo (magic_const_pseudo size m)) ]
       @ addback
       @ (if s > 0 then
            [ Binary { op = Sar; size; src = Imm (Int64.of_int s); dst = Reg DX } ]
@@ -202,7 +219,7 @@ let magic_divide ~signed size width n dst d op =
     in
     let q =
       pre_instrs @ incr_instrs
-      @ [ Mov (size, n2, Reg AX); UMulHigh (size, Imm m) ]
+      @ [ Mov (size, n2, Reg AX); UMulHigh (size, Pseudo (magic_const_pseudo size m)) ]
       @
       if post > 0 then
         [ Binary { op = Shr; size; src = Imm (Int64.of_int post); dst = Reg DX } ]
@@ -564,6 +581,20 @@ let convert_instruction = function
           Assembly.(
             (Mov (size, asm_src1, asm_dst) :: prep_count)
             @ [ Binary { op = shift_op; size; src = count_operand; dst = asm_dst } ])
+      | Tacky.Multiply ->
+          let size = size_of_val dst in
+          (match (size_of_val src1, src2) with
+          | Assembly.Quadword, Tacky.Constant (c, _)
+            when c = 3L || c = 5L || c = 9L ->
+              (* x*3/5/9 = lea (x,x,2/4/8): one-cycle latency vs imul *)
+              Assembly.
+                [ LeaIndexed (asm_src1, asm_src1, Int64.to_int c - 1, asm_dst) ]
+          | _ ->
+              Assembly.
+                [
+                  Mov (size, asm_src1, asm_dst);
+                  Binary { op = Mult; size; src = asm_src2; dst = asm_dst };
+                ])
       | _ ->
           let asm_op = convert_binop op in
           let size = size_of_val dst in
@@ -638,9 +669,12 @@ let convert_top_level = function
           None
         end
       in
+      Hashtbl.reset magic_consts;
+      magic_const_loads := [];
       let instructions =
         pass_params ~sret params @ List.concat_map convert_instruction body
       in
+      let instructions = List.rev !magic_const_loads @ instructions in
       Assembly.Function { name; global; instructions }
   | Tacky.StaticVariable { name; global; t; init } ->
       Assembly.StaticVariable { name; global; t; init }
