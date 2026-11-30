@@ -1241,6 +1241,28 @@ skip:
     nl();
     return 0;
 |} );
+    ( "addr_forward",
+      wide_prog
+        {|
+    struct P { long x; long y; };
+    struct P a = {1L, 2L};
+    struct P b = {3L, 4L};
+    struct P *p = &a;
+    p->x = p->y + 10L;
+    p->y = p->x * 2L;
+    struct P c = *p;
+    b.x = c.y + p->x;
+    long arr[4] = {5L, 6L, 7L, 8L};
+    long *q = arr;
+    q[2] = q[0] + q[1];
+    *(q + 3) = *(q + 2) * 2L;
+    int i = 2;
+    long *r = &arr[i];
+    *r = *r + arr[0];
+    print_long(a.x + a.y + b.x + b.y + c.x + c.y + arr[0] + arr[1] + arr[2] + arr[3]);
+    nl();
+    return 0;
+|} );
   ]
 
 (* Helper declarations/definitions injected for specific programs. *)

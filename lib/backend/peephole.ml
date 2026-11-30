@@ -26,17 +26,18 @@ let is_mem = function Stack _ | Data _ -> true | _ -> false
 let reads op instr =
   let mem_base = function Mem r -> op = Reg r | _ -> false in
   match instr with
-  | Mov (_, src, _) -> src = op || mem_base src
+  | Mov (_, src, dst) -> src = op || mem_base src || mem_base dst
   | Unary (_, _, dst) -> dst = op
-  | Binary { src; dst; _ } -> src = op || dst = op || mem_base src
+  | Binary { src; dst; _ } -> src = op || dst = op || mem_base src || mem_base dst
   | Cmp (_, a, b) -> a = op || b = op || mem_base a || mem_base b
   | Test (_, a) -> a = op || mem_base a
   | SetCC (_, a) -> a = op
   | Idiv (_, a) | Div (_, a) | MulHigh (_, a) | UMulHigh (_, a) ->
       a = op || op = Reg AX || mem_base a
   | Cdq _ -> op = Reg AX
-  | SignExtend { src; _ } | ZeroExtend { src; _ } -> src = op || mem_base src
-  | Movsx (_, _, a, _) | Movzx (_, _, a, _) -> a = op || mem_base a
+  | SignExtend { src; dst; _ } | ZeroExtend { src; dst; _ } ->
+      src = op || mem_base src || mem_base dst
+  | Movsx (_, _, a, b) | Movzx (_, _, a, b) -> a = op || mem_base a || mem_base b
   | Lea (src, _) -> src = op || mem_base src
   | LeaIndexed (b, i, _, _) -> b = op || i = op
   | Push a -> a = op || mem_base a
@@ -92,7 +93,7 @@ let rec window arr n i =
   in
   if i + 4 < n then
     match (arr.(i), arr.(i + 1), arr.(i + 2), arr.(i + 3), arr.(i + 4)) with
-    | Cmp (s, b, a), Mov (_, Imm 0L, t), SetCC (cc1, t1), Cmp (_, Imm 0L, t2), JmpCC (cc2, l)
+    | Cmp (s, b, a), Mov (_, Imm 0L, t), SetCC (cc1, t1), (Cmp (_, Imm 0L, t2) | Test (_, t2)), JmpCC (cc2, l)
       when t1 = t && t2 = t -> (
         match fused cc1 cc2 s b a l t with Some r -> r | None -> default ())
     | _ -> (
@@ -104,41 +105,74 @@ let rec window arr n i =
     | Some r -> r
     | None -> jump_next arr n i
 
-(* lea addr, r ; mov r, %r10 ; mov (r10), x  ->  mov addr, x  (and stores) *)
+(* Forward a lea'd stack/data address into the load/store that consumes it:
+   lea addr, r ; [add $c, r] ; [mov r, %r10] ; mov (%r10), x  ->  mov addr+c, x.
+   The lea (and offset add) drop out when the address register is dead after
+   the access, or is the load's own destination. *)
 and address_forward arr n i =
   match arr.(i) with
   | Lea (addr, Reg r) when is_mem addr ->
-      let load dst size =
-        if is_mem dst then
-          [ Mov (size, addr, Reg R11); Mov (size, Reg R11, dst) ]
-        else [ Mov (size, addr, dst) ]
+      let j, addr' =
+        match (addr, if i + 1 < n then Some arr.(i + 1) else None) with
+        | ( Stack off,
+            Some (Binary { op = Add; size = Quadword; src = Imm c; dst = Reg r' }) )
+          when r' = r ->
+            (i + 2, Stack (off + Int64.to_int c))
+        | _ -> (i + 1, addr)
       in
-      let store src size =
-        if is_mem src then
-          [ Mov (size, src, Reg R11); Mov (size, Reg R11, addr) ]
-        else [ Mov (size, src, addr) ]
+      (* find the first instruction touching r after the lea/add: it must be
+         the transfer to R10 (or, when r is R10, the indirect access itself) *)
+      let rec scan k =
+        if k >= n || k - i > 16 then None
+        else
+          match arr.(k) with
+          | Jmp _ | JmpCC _ | Label _ | Call _ | CallIndirect _ | Ret -> None
+          | instr ->
+              if reads (Reg r) instr || writes (Reg r) instr then Some k
+              else scan (k + 1)
       in
-      if i + 2 < n then
-        match (arr.(i + 1), arr.(i + 2)) with
-        | Mov (Quadword, Reg r', Reg R10), Mov (size, Mem R10, dst)
-          when r' = r && dead_after arr n (i + 3) (Reg r) ->
-            Some (load dst size, 3)
-        | Mov (Quadword, Reg r', Reg R10), Mov (size, src, Mem R10)
-          when r' = r && dead_after arr n (i + 3) (Reg r) ->
-            Some (store src size, 3)
-        | Mov (size, Mem R10, dst), _ when r = R10 && dead_after arr n (i + 2) (Reg R10) ->
-            Some (load dst size, 2)
-        | Mov (size, src, Mem R10), _ when r = R10 && dead_after arr n (i + 2) (Reg R10) ->
-            Some (store src size, 2)
-        | _ -> None
-      else if i + 1 < n then
-        match arr.(i + 1) with
-        | Mov (size, Mem R10, dst) when r = R10 && dead_after arr n (i + 2) (Reg R10) ->
-            Some (load dst size, 2)
-        | Mov (size, src, Mem R10) when r = R10 && dead_after arr n (i + 2) (Reg R10) ->
-            Some (store src size, 2)
-        | _ -> None
-      else None
+      (match scan j with
+      | None -> None
+      | Some k ->
+          let transfer_idx, access_idx =
+            if r = R10 then (k, k)
+            else
+              match arr.(k) with
+              | Mov (Quadword, Reg r', Reg R10) when r' = r -> (k, k + 1)
+              | _ -> (-1, -1)
+          in
+          if access_idx < 0 || access_idx >= n then None
+          else
+            let fold =
+              match arr.(access_idx) with
+              | Mov (size, Mem R10, dst) ->
+                  let repl =
+                    if is_mem dst then
+                      [ Mov (size, addr', Reg R11); Mov (size, Reg R11, dst) ]
+                    else [ Mov (size, addr', dst) ]
+                  in
+                  Some (repl, dst = Reg r)
+              | Mov (size, src, Mem R10) ->
+                  let repl =
+                    if is_mem src then
+                      [ Mov (size, src, Reg R11); Mov (size, Reg R11, addr') ]
+                    else [ Mov (size, src, addr') ]
+                  in
+                  Some (repl, false)
+              | _ -> None
+            in
+            (match fold with
+            | None -> None
+            | Some (repl, load_overwrites) ->
+                let end_idx = access_idx + 1 in
+                let drop_lea =
+                  load_overwrites || dead_after arr n end_idx (Reg r)
+                in
+                let prefix =
+                  if drop_lea then Array.sub arr j (transfer_idx - j)
+                  else Array.sub arr i (transfer_idx - i)
+                in
+                Some (Array.to_list prefix @ repl, end_idx - i)))
   | _ -> None
 
 and jump_next arr n i =
@@ -150,19 +184,28 @@ and jump_next arr n i =
   else ([ arr.(i) ], 1)
 
 let optimize_function instructions =
-  let arr = Array.of_list instructions in
-  let n = Array.length arr in
-  let out = ref [] in
-  let i = ref 0 in
-  while !i < n do
-    let repl, skip = window arr n !i in
-    out := List.rev_append repl !out;
-    i := !i + skip
-  done;
-  List.rev !out
-  |> List.map (function
-       | Cmp (size, Imm 0L, Reg r) -> Test (size, Reg r)
-       | instr -> instr)
+  let single_pass instructions =
+    let arr = Array.of_list instructions in
+    let n = Array.length arr in
+    let out = ref [] in
+    let i = ref 0 in
+    while !i < n do
+      let repl, skip = window arr n !i in
+      out := List.rev_append repl !out;
+      i := !i + skip
+    done;
+    List.rev !out
+    |> List.map (function
+         | Cmp (size, Imm 0L, Reg r) -> Test (size, Reg r)
+         | instr -> instr)
+  in
+  (* every rewrite shrinks the instruction count, so this terminates;
+     iterating catches opportunities exposed inside kept prefixes *)
+  let rec loop instructions =
+    let instructions' = single_pass instructions in
+    if instructions' = instructions then instructions else loop instructions'
+  in
+  loop instructions
 
 let optimize_program (Program top_levels) =
   Program
