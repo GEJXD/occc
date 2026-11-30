@@ -5,6 +5,7 @@
 open Tacky
 module StringMap = Map.Make (String)
 module StringSet = Set.Make (String)
+module IntSet = Set.Make (Int)
 
 (* Const_eval folds Ast operators; TACKY uses the same constructor names in a
    distinct type, so convert explicitly. *)
@@ -897,6 +898,201 @@ let addr_of_val v t =
       ([ AddrOf { src = x; dst = Var a } ], Var a)
   | Constant _ -> failwith "Internal error: aggregate constant place"
 
+(* ---- Scalar replacement of aggregates ----
+   A non-escaping local aggregate accessed only at constant offsets is
+   promoted to scalar member pseudos. tacky_gen lowers every aggregate
+   read/write (member access, whole-struct copy, by-value argument copy) to
+   chunk Load/Store through AddrOf, so rewriting those into member Copies
+   scalarizes the object; copies between two promoted objects become
+   member-wise copies that propagation and CSE then clean up. *)
+
+let scalar_leaves t =
+  let rec go t off prefix =
+    match t with
+    | Types.Structure tag ->
+        let def = Hashtbl.find Types.struct_table tag in
+        List.concat_map
+          (fun m ->
+            go m.Types.member_type
+              (off + m.Types.member_offset)
+              (prefix ^ "." ^ m.Types.member_name))
+          def.Types.members
+    | Types.Array (elem, n) ->
+        let es = Types.size elem in
+        List.concat_map
+          (fun i -> go elem (off + (i * es)) (prefix ^ "[" ^ string_of_int i ^ "]"))
+          (List.init n (fun i -> i))
+    | _ -> [ (off, prefix, t) ]
+  in
+  go t 0 ""
+
+let sra_def_var instr =
+  match instr with
+  | Unary { dst; _ } | Binary { dst; _ } | Copy { dst; _ }
+  | SignExtend { dst; _ } | ZeroExtend { dst; _ } | Truncate { dst; _ }
+  | AddrOf { dst; _ } | Load { dst; _ } | AddPtr { dst; _ } | FunCall { dst; _ } ->
+      (match dst with Var d -> Some d | _ -> None)
+  | _ -> None
+
+let scalar_replace_aggregates body params =
+  let arr = Array.of_list body in
+  let param_set = StringSet.of_list params in
+  let def_count = Hashtbl.create 32 in
+  Array.iter
+    (fun ins ->
+      match sra_def_var ins with
+      | Some d ->
+          Hashtbl.replace def_count d
+            (1 + try Hashtbl.find def_count d with Not_found -> 0)
+      | None -> ())
+    arr;
+  (* candidate aggregates: local, non-parameter, address taken *)
+  let candidates =
+    Array.fold_left
+      (fun acc ins ->
+        match ins with
+        | AddrOf { src; _ }
+          when (not (StringSet.mem src param_set))
+               && (not (StringSet.mem src acc))
+               &&
+               match Symbols.get_opt src with
+               | Some { attrs = Symbols.LocalAttr; t } -> Types.is_aggregate t
+               | _ -> false ->
+            StringSet.add src acc
+        | _ -> acc)
+      StringSet.empty arr
+  in
+  let replace_map = ref StringMap.empty in (* deriv temp -> member pseudo *)
+  let drop = ref IntSet.empty in
+  let member_of = Hashtbl.create 32 in (* (V, offset) -> pseudo *)
+  StringSet.iter
+    (fun v ->
+      let vt = (Symbols.get v).t in
+      let leaves = scalar_leaves vt in
+      let leaf_at off =
+        List.find_opt (fun (o, _, _) -> o = off) leaves
+      in
+      let deriv = Hashtbl.create 8 in
+      let valid = ref true in
+      let invalidate _ = valid := false in
+      let single_def d = Hashtbl.find_opt def_count d = Some 1 in
+      (* build derivative temps *)
+      let changed = ref true in
+      while !changed do
+        changed := false;
+        Array.iter
+          (fun ins ->
+            let add d off =
+              if not (single_def d) then invalidate ("multidef " ^ d)
+              else if Hashtbl.find_opt deriv d <> Some off then begin
+                Hashtbl.replace deriv d off;
+                changed := true
+              end
+            in
+            match ins with
+            | AddrOf { src; dst = Var d } when src = v -> add d 0
+            | AddPtr { ptr = Var p; index = Constant (off, _); scale; dst = Var d }
+              when Hashtbl.mem deriv p ->
+                add d (Hashtbl.find deriv p + (Int64.to_int off * scale))
+            | AddPtr { ptr = Var p; dst = Var _; _ } when Hashtbl.mem deriv p ->
+                invalidate "varindex-build"
+            | Copy { src = Var s; dst = Var d } when Hashtbl.mem deriv s ->
+                add d (Hashtbl.find deriv s)
+            | _ -> ())
+          arr
+      done;
+      let is_deriv = function Var x -> Hashtbl.mem deriv x | _ -> false in
+      let accesses = ref [] in
+      let vdrop = ref IntSet.empty in
+      Array.iteri
+        (fun idx ins ->
+          match ins with
+          | Load { src; dst } when is_deriv src ->
+              let off = Hashtbl.find deriv (match src with Var x -> x | _ -> "") in
+              accesses := (off, Types.size (type_of_val dst)) :: !accesses;
+              vdrop := IntSet.add idx !vdrop
+          | Store { src; dst } when is_deriv dst ->
+              if is_deriv src then invalidate "store-deriv-src";
+              let off = Hashtbl.find deriv (match dst with Var x -> x | _ -> "") in
+              accesses := (off, Types.size (type_of_val src)) :: !accesses;
+              vdrop := IntSet.add idx !vdrop
+          | AddPtr { ptr; index; dst; _ } when is_deriv ptr && is_deriv dst ->
+              if not (match index with Constant _ -> true | _ -> false) then
+                invalidate "varindex";
+              vdrop := IntSet.add idx !vdrop
+          | Copy { src; dst } when is_deriv src && is_deriv dst ->
+              vdrop := IntSet.add idx !vdrop
+          | AddrOf { src; dst } when src = v && is_deriv dst ->
+              vdrop := IntSet.add idx !vdrop
+          | FunCall { f; args; dst } ->
+              (* a call's aggregate result is materialized by codegen, not by
+                 TACKY stores, so such an object must stay in memory *)
+              if is_deriv f || List.exists is_deriv args || is_deriv dst then
+                invalidate "call-deriv";
+              if (match f with Var x -> x = v | _ -> false)
+                 || List.exists (function Var x -> x = v | _ -> false) args
+                 || (match dst with Var x -> x = v | _ -> false)
+              then invalidate "call-v"
+          | Return o ->
+              if Option.fold ~none:false ~some:is_deriv o then invalidate "ret-deriv";
+              if Option.fold ~none:false ~some:(function Var x -> x = v | _ -> false) o
+              then invalidate "ret-v"
+          | Store { src; _ } when is_deriv src -> invalidate "stored-addr"
+          | JumpIfZero (x, _) | JumpIfNotZero (x, _) -> if is_deriv x then invalidate "jump"
+          | Unary { src; _ } | SignExtend { src; _ } | ZeroExtend { src; _ }
+          | Truncate { src; _ } ->
+              if is_deriv src then invalidate "unary"
+          | Binary { src1; src2; _ } ->
+              if is_deriv src1 || is_deriv src2 then invalidate "binary"
+          | _ -> ())
+        arr;
+      (* every accessed offset must be a scalar leaf of matching size *)
+      List.iter
+        (fun (off, sz) ->
+          match leaf_at off with
+          | Some (_, _, lt) when Types.size lt = sz -> ()
+          | _ -> valid := false)
+        !accesses;
+      if !valid && !accesses <> [] then begin
+        drop := IntSet.union !drop !vdrop;
+        (* create member pseudos and record rewrites *)
+        let member off =
+          match Hashtbl.find_opt member_of (v, off) with
+          | Some p -> p
+          | None ->
+              let _, _, lt =
+                match leaf_at off with
+                | Some l -> l
+                | None -> failwith "Internal error: sra leaf"
+              in
+              let p = v ^ ".sra" ^ string_of_int off in
+              Symbols.add_automatic_var p ~t:lt;
+              Hashtbl.replace member_of (v, off) p;
+              p
+        in
+        Hashtbl.iter
+          (fun d off -> replace_map := StringMap.add d (member off) !replace_map)
+          deriv
+      end)
+    candidates;
+  if StringMap.is_empty !replace_map then body
+  else
+    let out = ref [] in
+    Array.iteri
+      (fun idx ins ->
+        if IntSet.mem idx !drop then
+          match ins with
+          | Load { src = Var s; dst } ->
+              let m = StringMap.find s !replace_map in
+              out := Copy { src = Var m; dst } :: !out
+          | Store { src; dst = Var s } ->
+              let m = StringMap.find s !replace_map in
+              out := Copy { src; dst = Var m } :: !out
+          | _ -> () (* dropped AddrOf/AddPtr/Copy address chains *)
+        else out := ins :: !out)
+      arr;
+    List.rev !out
+
 let inline_functions top_levels =
   let functions =
     List.fold_left
@@ -906,19 +1102,9 @@ let inline_functions top_levels =
         | _ -> acc)
       StringMap.empty top_levels
   in
-  let scalar_type t = not (Types.is_aggregate t) in
   let inlineable name =
     match StringMap.find_opt name functions with
-    | Some (params, body) ->
-        let ret_t =
-          match (Symbols.get name).t with
-          | Types.FunType { ret_type; _ } -> ret_type
-          | _ -> Types.Void
-        in
-        (* aggregates pass efficiently in registers under the ABI; inlining
-           them without scalar replacement would add memory copies *)
-        List.length body <= 50 && scalar_type ret_t
-        && List.for_all (fun p -> scalar_type (Symbols.get p).t) params
+    | Some (_, body) -> List.length body <= 50
     | None -> false
   in
   let budget = ref 200 in
@@ -1057,6 +1243,8 @@ let optimize_program (Program top_levels) =
   Program
     (List.map
        (function
-         | Function f -> Function { f with body = optimize_body f.body }
+         | Function f ->
+             let body = scalar_replace_aggregates f.body f.params in
+             Function { f with body = optimize_body body }
          | StaticVariable _ as sv -> sv)
        top_levels)

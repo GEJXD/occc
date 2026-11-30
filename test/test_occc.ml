@@ -1273,11 +1273,29 @@ skip:
     nl();
     return 0;
 |} );
+    ( "sra_local",
+      wide_prog
+        {|
+    struct P p; p.x = 3L; p.y = 4L;
+    long s = 0;
+    for (int i = 0; i < 1000; i++) {
+        p.x = p.x + p.y;
+        p.y = p.y + 1L;
+        struct P q = p;
+        s += q.x + q.y;
+        p.x = p.x % 1000000007L;
+        p.y = p.y % 1000000007L;
+    }
+    print_long(s);
+    nl();
+    return 0;
+|} );
   ]
 
 (* Helper declarations/definitions injected for specific programs. *)
 let extra_decls =
   [
+    ( "sra_local", "struct P { long x; long y; };\n" );
     ( "inline_static",
       "static int counter = 0;\n\
        int tick(int x) { counter = counter + 1; if (x > 10) return x * 2; return x + counter; }\n\
