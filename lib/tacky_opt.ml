@@ -603,6 +603,167 @@ let eliminate_dead_stores body =
     done;
     !result
 
+(* ---- Common subexpression elimination, redundant load elimination and
+   store-to-load forwarding (forward must-analysis) ----
+
+   Pure computations and loads are keyed by their operands; a repeated
+   expression reuses the earlier result. Any store or call invalidates loads
+   (and expressions reading aliasable variables); a store forwards its value
+   to a subsequent load of the same address. *)
+
+type expr =
+  | EUnary of unary_operator * tacky_val
+  | EBinary of binary_operator * tacky_val * tacky_val
+  | EAddPtr of tacky_val * tacky_val * int
+  | EAddrOf of string
+  | ELoad of tacky_val * Types.t
+  | ESignExtend of tacky_val * Types.t
+  | EZeroExtend of tacky_val * Types.t
+  | ETruncate of tacky_val * Types.t
+
+module ExprMap = Map.Make (struct
+  type t = expr
+
+  let compare = Stdlib.compare
+end)
+
+let expr_vals = function
+  | EUnary (_, a) | ESignExtend (a, _) | EZeroExtend (a, _) | ETruncate (a, _)
+  | ELoad (a, _) ->
+      [ a ]
+  | EBinary (_, a, b) | EAddPtr (a, b, _) -> [ a; b ]
+  | EAddrOf _ -> []
+
+let is_load_expr = function ELoad _ -> true | _ -> false
+
+let expr_trackable e =
+  List.for_all
+    (function Var x -> not (is_mutable_var x) | Constant _ -> true)
+    (expr_vals e)
+
+let expr_of_instr instr dst_t =
+  match instr with
+  | Unary { op; src; _ } -> Some (EUnary (op, src))
+  | Binary { op; src1; src2; _ } -> Some (EBinary (op, src1, src2))
+  | AddPtr { ptr; index; scale; _ } -> Some (EAddPtr (ptr, index, scale))
+  | AddrOf { src; _ } -> Some (EAddrOf src)
+  | Load { src; _ } -> Some (ELoad (src, dst_t))
+  | SignExtend { src; _ } -> Some (ESignExtend (src, dst_t))
+  | ZeroExtend { src; _ } -> Some (EZeroExtend (src, dst_t))
+  | Truncate { src; _ } -> Some (ETruncate (src, dst_t))
+  | _ -> None
+
+let dst_of_instr = function
+  | Unary { dst; _ } | Binary { dst; _ } | Copy { dst; _ }
+  | SignExtend { dst; _ } | ZeroExtend { dst; _ } | Truncate { dst; _ }
+  | AddrOf { dst; _ } | Load { dst; _ } | AddPtr { dst; _ } | FunCall { dst; _ } ->
+      Some dst
+  | _ -> None
+
+let eliminate_redundant body =
+  let arr = Array.of_list body in
+  let n = Array.length arr in
+  if n = 0 then []
+  else
+    let label_idx =
+      Array.fold_left
+        (fun (i, acc) instr ->
+          match instr with
+          | Label l -> (i + 1, StringMap.add l i acc)
+          | _ -> (i + 1, acc))
+        (0, StringMap.empty) arr
+      |> snd
+    in
+    let succ i =
+      let fallthrough = if i + 1 < n then [ i + 1 ] else [] in
+      match arr.(i) with
+      | Jump l -> (
+          match StringMap.find_opt l label_idx with
+          | Some j -> [ j ]
+          | None -> fallthrough)
+      | JumpIfZero (_, l) | JumpIfNotZero (_, l) -> (
+          match StringMap.find_opt l label_idx with
+          | Some j -> j :: fallthrough
+          | None -> fallthrough)
+      | Return _ -> []
+      | _ -> fallthrough
+    in
+    let preds = Array.make n [] in
+    for i = 0 to n - 1 do
+      List.iter (fun j -> preds.(j) <- i :: preds.(j)) (succ i)
+    done;
+    let kill m dst =
+      match dst with
+      | Var d ->
+          ExprMap.filter
+            (fun e t ->
+              t <> d
+              && not (List.exists (function Var x -> x = d | _ -> false) (expr_vals e)))
+            m
+      | _ -> m
+    in
+    let invalidate_memory m =
+      ExprMap.filter (fun e _ -> (not (is_load_expr e)) && expr_trackable e) m
+    in
+    let meet ms =
+      match ms with
+      | [] -> ExprMap.empty
+      | m0 :: rest ->
+          List.fold_left
+            (fun acc m ->
+              ExprMap.merge
+                (fun _ a b ->
+                  match (a, b) with Some x, Some y when x = y -> Some x | _ -> None)
+                acc m)
+            m0 rest
+    in
+    let transfer m instr =
+      match instr with
+      | Store { src; dst } ->
+          let m' = invalidate_memory m in
+          let m'' =
+            match (dst, src) with
+            | Var _, Var s -> ExprMap.add (ELoad (dst, type_of_val src)) s m'
+            | _ -> m'
+          in
+          (m'', instr)
+      | FunCall { dst; _ } -> (invalidate_memory (kill m dst), instr)
+      | Copy { dst; _ } -> (kill m dst, instr)
+      | ( Unary _ | Binary _ | AddPtr _ | AddrOf _ | Load _ | SignExtend _
+        | ZeroExtend _ | Truncate _ ) as i -> (
+          match dst_of_instr i with
+          | Some (Var d) -> (
+              let e = expr_of_instr i (type_of_val (Var d)) in
+              match e with
+              | Some e -> (
+                  match ExprMap.find_opt e m with
+                  | Some t
+                    when t <> d && type_of_val (Var t) = type_of_val (Var d) ->
+                      (kill m (Var d), Copy { src = Var t; dst = Var d })
+                  | _ -> (ExprMap.add e d (kill m (Var d)), i))
+              | None -> (kill m (Var d), i))
+          | _ -> (m, i))
+      | Return _ | Jump _ | JumpIfZero _ | JumpIfNotZero _ | Label _ -> (m, instr)
+    in
+    let in_maps = Array.make n ExprMap.empty in
+    let out_maps = Array.make n ExprMap.empty in
+    let changed = ref true in
+    while !changed do
+      changed := false;
+      for i = 0 to n - 1 do
+        let incoming = meet (List.map (fun p -> out_maps.(p)) preds.(i)) in
+        let outgoing, _ = transfer incoming arr.(i) in
+        if
+          not (ExprMap.equal Stdlib.( = ) incoming in_maps.(i))
+          || not (ExprMap.equal Stdlib.( = ) outgoing out_maps.(i))
+        then changed := true;
+        in_maps.(i) <- incoming;
+        out_maps.(i) <- outgoing
+      done
+    done;
+    Array.mapi (fun i instr -> snd (transfer in_maps.(i) instr)) arr
+    |> Array.to_list
+
 (* ---- Fixed-point driver ---- *)
 
 let optimize_body body =
@@ -612,6 +773,7 @@ let optimize_body body =
       |> fold_constants
       |> simplify_algebra
       |> propagate_copies
+      |> eliminate_redundant
       |> thread_jumps
       |> eliminate_unreachable
       |> eliminate_dead_stores
