@@ -1263,11 +1263,25 @@ skip:
     nl();
     return 0;
 |} );
+    ( "inline_static",
+      prog
+        {|
+    print_int(sum_to(8));
+    print_int(counter);
+    print_int(tick(20));
+    print_int(counter);
+    nl();
+    return 0;
+|} );
   ]
 
 (* Helper declarations/definitions injected for specific programs. *)
 let extra_decls =
   [
+    ( "inline_static",
+      "static int counter = 0;\n\
+       int tick(int x) { counter = counter + 1; if (x > 10) return x * 2; return x + counter; }\n\
+       int sum_to(int n) { int s = 0; for (int i = 0; i < n; i++) s += tick(i); return s; }\n" );
     ( "recursion",
       "int fib(int n) { if (n < 2) return n; return fib(n-1) + fib(n-2); }\n" );
     ( "many_args",

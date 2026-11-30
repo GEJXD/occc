@@ -191,26 +191,23 @@ let simplify_instruction prev instr =
             Binary
               { op = ShiftRight; src1 = Var biased; src2 = Constant (Int64.of_int k, Types.Int); dst };
           ]
-      (* signed remainder by a power of two: r = x - (x / 2^k) * 2^k *)
+      (* signed remainder by a power of two:
+         bias = (x >> (w-1)) & (2^k-1); r = ((x + bias) & (2^k-1)) - bias *)
       | Mod, _, Constant (c, _)
         when signed && is_power_of_two c && log2_exact c < width ->
-          let k = log2_exact c in
           let sign = make_temp t in
-          let mask = make_temp t in
+          let bias = make_temp t in
           let biased = make_temp t in
-          let q = make_temp t in
-          let qd = make_temp t in
+          let masked = make_temp t in
           [
             Binary
               { op = ShiftRight; src1; src2 = Constant (Int64.of_int (width - 1), Types.Int); dst = Var sign };
             Binary
-              { op = BitAnd; src1 = Var sign; src2 = Constant (Int64.sub c 1L, t); dst = Var mask };
-            Binary { op = Add; src1; src2 = Var mask; dst = Var biased };
+              { op = BitAnd; src1 = Var sign; src2 = Constant (Int64.sub c 1L, t); dst = Var bias };
+            Binary { op = Add; src1; src2 = Var bias; dst = Var biased };
             Binary
-              { op = ShiftRight; src1 = Var biased; src2 = Constant (Int64.of_int k, Types.Int); dst = Var q };
-            Binary
-              { op = ShiftLeft; src1 = Var q; src2 = Constant (Int64.of_int k, Types.Int); dst = Var qd };
-            Binary { op = Subtract; src1; src2 = Var qd; dst };
+              { op = BitAnd; src1 = Var biased; src2 = Constant (Int64.sub c 1L, t); dst = Var masked };
+            Binary { op = Subtract; src1 = Var masked; src2 = Var bias; dst };
           ]
       (* self-comparisons are constant (no floating point on this target) *)
       | (Equal | LessOrEqual | GreaterOrEqual), Var a, Var b when a = b ->
@@ -766,6 +763,184 @@ let eliminate_redundant body =
 
 (* ---- Fixed-point driver ---- *)
 
+(* ---- Function inlining ----
+   Small direct calls are expanded in place: arguments copy into renamed
+   parameters, returns become copies to a result temporary plus a jump to a
+   continuation label. Aggregates are copied chunk by chunk. Recursive calls
+   are expanded only to a bounded depth; a global budget caps code growth. *)
+
+let chunk_sizes size =
+  let rec go n acc =
+    if n >= 8 then go (n - 8) ((8, Types.Long) :: acc)
+    else if n >= 4 then go (n - 4) ((4, Types.Int) :: acc)
+    else if n >= 2 then go (n - 2) ((2, Types.Short) :: acc)
+    else if n >= 1 then go (n - 1) ((1, Types.Char) :: acc)
+    else List.rev acc
+  in
+  go size []
+
+let copy_aggregate src_addr dst_addr size =
+  let offset = ref 0 in
+  List.concat_map
+    (fun (chunk, chunk_t) ->
+      let off = Constant (Int64.of_int !offset, Types.Long) in
+      let sp = make_temp (Types.Pointer chunk_t) in
+      let dp = make_temp (Types.Pointer chunk_t) in
+      let tmp = make_temp chunk_t in
+      offset := !offset + chunk;
+      [
+        AddPtr { ptr = src_addr; index = off; scale = 1; dst = Var sp };
+        AddPtr { ptr = dst_addr; index = off; scale = 1; dst = Var dp };
+        Load { src = Var sp; dst = Var tmp };
+        Store { src = Var tmp; dst = Var dp };
+      ])
+    (chunk_sizes size)
+
+let addr_of_val v t =
+  match v with
+  | Var x ->
+      let a = make_temp (Types.Pointer t) in
+      ([ AddrOf { src = x; dst = Var a } ], Var a)
+  | Constant _ -> failwith "Internal error: aggregate constant place"
+
+let inline_functions top_levels =
+  let functions =
+    List.fold_left
+      (fun acc tl ->
+        match tl with
+        | Function { name; params; body; _ } -> StringMap.add name (params, body) acc
+        | _ -> acc)
+      StringMap.empty top_levels
+  in
+  let scalar_type t = not (Types.is_aggregate t) in
+  let inlineable name =
+    match StringMap.find_opt name functions with
+    | Some (params, body) ->
+        let ret_t =
+          match (Symbols.get name).t with
+          | Types.FunType { ret_type; _ } -> ret_type
+          | _ -> Types.Void
+        in
+        (* aggregates pass efficiently in registers under the ABI; inlining
+           them without scalar replacement would add memory copies *)
+        List.length body <= 50 && scalar_type ret_t
+        && List.for_all (fun p -> scalar_type (Symbols.get p).t) params
+    | None -> false
+  in
+  let budget = ref 200 in
+  let rec process body depth =
+    List.concat_map
+      (fun instr ->
+        match instr with
+        | FunCall { f = Var name; args; dst }
+          when depth > 0 && !budget > 0 && inlineable name ->
+            decr budget;
+            expand name args dst (depth - 1)
+        | _ -> [ instr ])
+      body
+  and expand name args dst depth =
+    let params, body = StringMap.find name functions in
+    let ret_t =
+      match (Symbols.get name).t with
+      | Types.FunType { ret_type; _ } -> ret_type
+      | _ -> Types.Void
+    in
+    (* rename callee locals (params and automatics); statics and function
+       symbols keep their names *)
+    let rmap = ref StringMap.empty in
+    let rename_var x =
+      match Symbols.get_opt x with
+      | Some { attrs = Symbols.LocalAttr; t } -> (
+          match StringMap.find_opt x !rmap with
+          | Some n -> n
+          | None ->
+              let n = make_temp t in
+              rmap := StringMap.add x n !rmap;
+              n)
+      | _ -> x
+    in
+    let rv v = match v with Var x -> Var (rename_var x) | Constant _ -> v in
+    let lmap = ref StringMap.empty in
+    let rename_label l =
+      match StringMap.find_opt l !lmap with
+      | Some n -> n
+      | None ->
+          let n = Unique_ids.make_label "inline" in
+          lmap := StringMap.add l n !lmap;
+          n
+    in
+    let rename_instr instr =
+      match instr with
+      | Return v -> Return (Option.map rv v)
+      | Unary { op; src; dst } -> Unary { op; src = rv src; dst = rv dst }
+      | Binary { op; src1; src2; dst } ->
+          Binary { op; src1 = rv src1; src2 = rv src2; dst = rv dst }
+      | Copy { src; dst } -> Copy { src = rv src; dst = rv dst }
+      | SignExtend { src; dst } -> SignExtend { src = rv src; dst = rv dst }
+      | ZeroExtend { src; dst } -> ZeroExtend { src = rv src; dst = rv dst }
+      | Truncate { src; dst } -> Truncate { src = rv src; dst = rv dst }
+      | AddrOf { src; dst } -> AddrOf { src = rename_var src; dst = rv dst }
+      | Load { src; dst } -> Load { src = rv src; dst = rv dst }
+      | Store { src; dst } -> Store { src = rv src; dst = rv dst }
+      | AddPtr { ptr; index; scale; dst } ->
+          AddPtr { ptr = rv ptr; index = rv index; scale; dst = rv dst }
+      | Jump l -> Jump (rename_label l)
+      | JumpIfZero (v, l) -> JumpIfZero (rv v, rename_label l)
+      | JumpIfNotZero (v, l) -> JumpIfNotZero (rv v, rename_label l)
+      | Label l -> Label (rename_label l)
+      | FunCall { f; args; dst } ->
+          FunCall { f = rv f; args = List.map rv args; dst = rv dst }
+    in
+    let cont = Unique_ids.make_label "inline_cont" in
+    let result_tmp =
+      if ret_t = Types.Void then None else Some (make_temp ret_t)
+    in
+    let arg_copies =
+      List.concat
+        (List.map2
+           (fun p a ->
+             let pt = (Symbols.get p).t in
+             let p' = Var (rename_var p) in
+             if Types.is_aggregate pt then
+               let si, sa = addr_of_val a pt in
+               let di, da = addr_of_val p' pt in
+               si @ di @ copy_aggregate sa da (Types.size pt)
+             else [ Copy { src = a; dst = p' } ])
+           params args)
+    in
+    let body = List.map rename_instr body in
+    let body = process body depth in
+    let rewrite_return instr =
+      match instr with
+      | Return None -> [ Jump cont ]
+      | Return (Some v) -> (
+          match result_tmp with
+          | None -> [ Jump cont ]
+          | Some rt when Types.is_aggregate ret_t ->
+              let si, sa = addr_of_val v ret_t in
+              let di, da = addr_of_val (Var rt) ret_t in
+              si @ di @ copy_aggregate sa da (Types.size ret_t) @ [ Jump cont ]
+          | Some rt -> [ Copy { src = v; dst = Var rt }; Jump cont ])
+      | i -> [ i ]
+    in
+    let body_instrs = List.concat_map rewrite_return body in
+    let result_copy =
+      match result_tmp with
+      | None -> []
+      | Some rt when Types.is_aggregate ret_t ->
+          let si, sa = addr_of_val (Var rt) ret_t in
+          let di, da = addr_of_val dst ret_t in
+          si @ di @ copy_aggregate sa da (Types.size ret_t)
+      | Some rt -> [ Copy { src = Var rt; dst } ]
+    in
+    arg_copies @ body_instrs @ [ Label cont ] @ result_copy
+  in
+  List.map
+    (function
+      | Function f -> Function { f with body = process f.body 3 }
+      | StaticVariable _ as sv -> sv)
+    top_levels
+
 let optimize_body body =
   let rec loop body =
     let body' =
@@ -783,6 +958,7 @@ let optimize_body body =
   loop body
 
 let optimize_program (Program top_levels) =
+  let top_levels = inline_functions top_levels in
   Program
     (List.map
        (function
