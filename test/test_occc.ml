@@ -1666,7 +1666,7 @@ let test_unreachable _ =
 let validate_unit src =
   let ctx : Context.t = Context.create () in
   let ast = Parser.parser ctx (Lexer.lexer src) in
-  let resolved = Resolve.resolve ast in
+  let resolved = Resolve.resolve ctx ast in
   let typed =
     try Typecheck.typecheck ctx resolved
     with Types.Incomplete_type msg -> failwith msg

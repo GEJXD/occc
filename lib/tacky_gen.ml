@@ -46,7 +46,7 @@ let convert_comop = function
 (* Every temporary is registered in the symbol table so later passes can
    look up its type. *)
 let make_temp (ctx : Context.t) t =
-  let name = Unique_ids.make_temporary () in
+  let name = Unique_ids.make_temporary ctx.ids in
   Symbols.add_automatic_var ctx.symbols name ~t;
   T.Var name
 
@@ -128,7 +128,7 @@ and emit_base_place (ctx : Context.t) e =
 
 and read_place (ctx : Context.t) place t =
   if Types.is_aggregate t then
-    let name = Unique_ids.make_temporary () in
+    let name = Unique_ids.make_temporary ctx.ids in
     Symbols.add_automatic_var ctx.symbols name ~t;
     (copy_struct ctx t place (Direct name), T.Var name)
   else
@@ -363,8 +363,8 @@ and emit_binary_expression (ctx : Context.t) op e1 e2 =
 and emit_and_expression (ctx : Context.t) e1 e2 =
   let eval_v1, v1 = emit_tacky_for_exp ctx e1 in
   let eval_v2, v2 = emit_tacky_for_exp ctx e2 in
-  let false_label = Unique_ids.make_label "and_false" in
-  let end_label = Unique_ids.make_label "and_end" in
+  let false_label = Unique_ids.make_label ctx.ids "and_false" in
+  let end_label = Unique_ids.make_label ctx.ids "and_end" in
   let dst = make_temp ctx Types.Int in
   let instr_lst =
     eval_v1
@@ -384,8 +384,8 @@ and emit_and_expression (ctx : Context.t) e1 e2 =
 and emit_or_expressiont (ctx : Context.t) e1 e2 =
   let eval_v1, v1 = emit_tacky_for_exp ctx e1 in
   let eval_v2, v2 = emit_tacky_for_exp ctx e2 in
-  let false_label = Unique_ids.make_label "or_false" in
-  let end_label = Unique_ids.make_label "or_end" in
+  let false_label = Unique_ids.make_label ctx.ids "or_false" in
+  let end_label = Unique_ids.make_label ctx.ids "or_end" in
   let dst = make_temp ctx Types.Int in
   let instr_lst =
     eval_v1
@@ -472,11 +472,11 @@ and emit_conditional_expression (ctx : Context.t) condition then_result else_res
   let eval_cond, c = emit_tacky_for_exp ctx condition in
   let eval_v1, v1 = emit_tacky_for_exp ctx then_result in
   let eval_v2, v2 = emit_tacky_for_exp ctx else_result in
-  let e2_label = Unique_ids.make_label "conditional_else" in
-  let end_label = Unique_ids.make_label "conditional_end" in
+  let e2_label = Unique_ids.make_label ctx.ids "conditional_else" in
+  let end_label = Unique_ids.make_label ctx.ids "conditional_end" in
   (* both branches were cast to their common type *)
   let t = val_type ctx v1 in
-  let dst_name = Unique_ids.make_temporary () in
+  let dst_name = Unique_ids.make_temporary ctx.ids in
   Symbols.add_automatic_var ctx.symbols dst_name ~t;
   let dst = T.Var dst_name in
   let instr_lst =
@@ -589,14 +589,14 @@ and emit_init (ctx : Context.t) place t init =
 and emit_tacky_for_if_statement (ctx : Context.t) condition then_clause = function
   | None ->
       let eval_cond, c = emit_tacky_for_exp ctx condition in
-      let end_label = Unique_ids.make_label "if_end" in
+      let end_label = Unique_ids.make_label ctx.ids "if_end" in
       eval_cond
       @ (T.JumpIfZero (c, end_label) :: emit_tacky_for_statement ctx then_clause)
       @ [ T.Label end_label ]
   | Some else_clause ->
       let eval_cond, c = emit_tacky_for_exp ctx condition in
-      let end_label = Unique_ids.make_label "if_end" in
-      let else_label = Unique_ids.make_label "else" in
+      let end_label = Unique_ids.make_label ctx.ids "if_end" in
+      let else_label = Unique_ids.make_label ctx.ids "else" in
       eval_cond
       @ (T.JumpIfZero (c, else_label) :: emit_tacky_for_statement ctx then_clause)
       @ T.Jump end_label :: T.Label else_label
@@ -604,7 +604,7 @@ and emit_tacky_for_if_statement (ctx : Context.t) condition then_clause = functi
       @ [ T.Label end_label ]
 
 and emit_tacky_for_do_loop (ctx : Context.t) body condition id =
-  let start_label = Unique_ids.make_label "do_loop_start" in
+  let start_label = Unique_ids.make_label ctx.ids "do_loop_start" in
   let cont_label = continue_label id in
   let br_label = break_label id in
   let eval_condition, c = emit_tacky_for_exp ctx condition in
@@ -621,7 +621,7 @@ and emit_tacky_for_while_loop (ctx : Context.t) condition body id =
   @ [ T.Jump cont_label; T.Label br_label ]
 
 and emit_tacky_for_for_loop (ctx : Context.t) init condition post body id =
-  let start_label = Unique_ids.make_label "for_start" in
+  let start_label = Unique_ids.make_label ctx.ids "for_start" in
   let cont_label = continue_label id in
   let br_label = break_label id in
   let for_init_instructions =
