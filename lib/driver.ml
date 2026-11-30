@@ -43,6 +43,38 @@ let move_file src dst =
           Out_channel.output_string oc content);
       safe_remove src
 
+(* True when a message already carries a source location (file:line:col:), as
+   lex/parse/semantic errors do. *)
+let has_location msg =
+  let n = String.length msg in
+  let is_digit c = c >= '0' && c <= '9' in
+  let rec skip_digits i =
+    if i < n && is_digit msg.[i] then skip_digits (i + 1) else i
+  in
+  let rec scan i =
+    if i >= n then false
+    else if msg.[i] = ':' then
+      let a = skip_digits (i + 1) in
+      if a > i + 1 && a < n && msg.[a] = ':' then
+        let b = skip_digits (a + 1) in
+        if b > a + 1 && b < n && msg.[b] = ':' then true else scan (i + 1)
+      else scan (i + 1)
+    else scan (i + 1)
+  in
+  scan 0
+
+(* Run a per-file step; annotate errors that lack a source location with the
+   file being compiled, so multi-file builds say which input failed. Located
+   errors (and lex/parse exceptions) pass through unchanged. *)
+let with_file src f =
+  try f () with
+  | Failure msg when not (has_location msg) -> failwith (src ^ ": " ^ msg)
+  | Types.Incomplete_type msg -> failwith (src ^ ": " ^ msg)
+  | Not_found ->
+      failwith (src ^ ": internal error: missing symbol or type (Not_found)")
+  | Invalid_argument msg -> failwith (src ^ ": internal error: " ^ msg)
+  | Sys_error msg -> failwith (src ^ ": " ^ msg)
+
 let compile_files stage output files =
   if files = [] then failwith "no input files";
   let single = List.length files = 1 in
@@ -76,41 +108,41 @@ let compile_files stage output files =
       | Settings.Executable ->
           let objs =
             List.map
-              (fun src ->
+              (fun src -> with_file src (fun () ->
                 let a = asm_of src in
                 let o = fresh ".o" in
                 run_command cc [ "-c"; a; "-o"; o ];
-                o)
+                o))
               files
           in
           let exe = match output with Some o -> o | None -> "a.out" in
           run_command cc (objs @ [ "-o"; exe ])
       | Settings.Obj ->
           List.iter
-            (fun src ->
+            (fun src -> with_file src (fun () ->
               let dst =
                 match output with
                 | Some o when single -> o
                 | _ -> replace_extension src ".o"
               in
               let a = asm_of src in
-              run_command cc [ "-c"; a; "-o"; dst ])
+              run_command cc [ "-c"; a; "-o"; dst ]))
             files
       | Settings.Assembly ->
           List.iter
-            (fun src ->
+            (fun src -> with_file src (fun () ->
               let dst =
                 match output with
                 | Some o when single -> o
                 | _ -> replace_extension src ".s"
               in
               let a = asm_of src in
-              move_file a dst)
+              move_file a dst))
             files
       | _ ->
           (* lex / parse / validate / tacky / codegen: dumps and side effects *)
           List.iter
-            (fun src ->
+            (fun src -> with_file src (fun () ->
               let p = preprocess src in
-              Compile.compile ~base:(output_base src p) stage p)
+              Compile.compile ~base:(output_base src p) stage p))
             files)

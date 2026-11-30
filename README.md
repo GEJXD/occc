@@ -737,7 +737,7 @@ OPTIONS
        -s, -S
            Stop before assembling (keep .s file)
 
-       -t VAL, --target=VAL (default=linux)
+       -t VAL, --target=VAL (default: auto-detect via uname)
            Choose target platform
 
        --tacky

@@ -2,20 +2,28 @@ open Occc
 open Cmdliner
 
 let current_platform =
-  let uname_output =
-    let ic = Unix.open_process_in "uname" in
-    let result = In_channel.input_all ic in
-    let _ = Unix.close_process_in ic in
-    String.lowercase_ascii result
-  in
-  if String.starts_with ~prefix:"linux" uname_output then Settings.Linux
-  else Settings.OS_X
+  lazy
+    (let uname_output =
+       let ic = Unix.open_process_in "uname" in
+       let result = In_channel.input_all ic in
+       let _ = Unix.close_process_in ic in
+       String.lowercase_ascii result
+     in
+     if String.starts_with ~prefix:"linux" uname_output then Settings.Linux
+     else Settings.OS_X)
 
 let error msg =
   prerr_endline ("occc: error: " ^ msg);
   exit 1
 
 let do_compile target debug opt_level no_regalloc stage output files =
+  if opt_level < 0 || opt_level > 1 then
+    failwith
+      (Printf.sprintf "unsupported optimization level %d (expected 0 or 1)"
+         opt_level);
+  let target =
+    match target with Some t -> t | None -> Lazy.force current_platform
+  in
   Settings.platform := target;
   Settings.debug := debug;
   Settings.opt_level := opt_level;
@@ -55,9 +63,9 @@ let stage =
   Arg.(value & vflag Settings.Executable [ lex; parse; validate; tacky; obj; codegen; assembly ])
 
 let target =
-  let doc = "Choose target platform" in
+  let doc = "Choose target platform (default: auto-detect via uname)" in
   let target = Arg.enum [ ("linux", Settings.Linux); ("osx", Settings.OS_X) ] in
-  Arg.(value & opt target current_platform & info [ "t"; "target" ] ~doc)
+  Arg.(value & opt (some target) None & info [ "t"; "target" ] ~doc)
 
 let debug =
   let doc =
