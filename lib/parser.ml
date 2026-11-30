@@ -108,7 +108,7 @@ module Private = struct
 
   let new_tag_key (ctx : Context.t) kind name =
     let prefix = match kind with Struct_tag -> "struct." | Enum_tag -> "enum." in
-    let key = Unique_ids.make_named_temporary (prefix ^ name) in
+    let key = Unique_ids.make_named_temporary ctx.ids (prefix ^ name) in
     Types.register_tag_name ctx.types key name;
     key
 
@@ -1104,7 +1104,7 @@ module Private = struct
                       if has_body then
                         raise
                           (ParserError "Unnamed parameter in function definition")
-                      else (Unique_ids.make_named_temporary "param", pt))
+                      else (Unique_ids.make_named_temporary ctx.ids "param", pt))
                 params
             in
             let body =

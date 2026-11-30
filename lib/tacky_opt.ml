@@ -54,7 +54,7 @@ let is_mutable_var (ctx : Context.t) s =
   | _ -> Symbols.is_address_taken ctx.symbols s
 
 let make_temp (ctx : Context.t) t =
-  let name = Unique_ids.make_temporary () in
+  let name = Unique_ids.make_temporary ctx.ids in
   Symbols.add_automatic_var ctx.symbols name ~t;
   name
 
@@ -1148,7 +1148,7 @@ let inline_functions (ctx : Context.t) top_levels =
       match StringMap.find_opt l !lmap with
       | Some n -> n
       | None ->
-          let n = Unique_ids.make_label "inline" in
+          let n = Unique_ids.make_label ctx.ids "inline" in
           lmap := StringMap.add l n !lmap;
           n
     in
@@ -1174,7 +1174,7 @@ let inline_functions (ctx : Context.t) top_levels =
       | FunCall { f; args; dst } ->
           FunCall { f = rv f; args = List.map rv args; dst = rv dst }
     in
-    let cont = Unique_ids.make_label "inline_cont" in
+    let cont = Unique_ids.make_label ctx.ids "inline_cont" in
     let result_tmp =
       if ret_t = Types.Void then None else Some (make_temp ctx ret_t)
     in

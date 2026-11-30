@@ -16,7 +16,7 @@ let rec label_statement (ctx : Context.t) ~break ~continue = function
       | None -> failwith "Continue outside of loop"
       | Some id -> Continue id)
   | While while_loop ->
-      let new_id = Unique_ids.make_label "while" in
+      let new_id = Unique_ids.make_label ctx.ids "while" in
       While
         {
           while_loop with
@@ -26,7 +26,7 @@ let rec label_statement (ctx : Context.t) ~break ~continue = function
           id = new_id;
         }
   | DoWhile do_loop ->
-      let new_id = Unique_ids.make_label "do_while" in
+      let new_id = Unique_ids.make_label ctx.ids "do_while" in
       DoWhile
         {
           do_loop with
@@ -36,7 +36,7 @@ let rec label_statement (ctx : Context.t) ~break ~continue = function
           id = new_id;
         }
   | For for_loop ->
-      let new_id = Unique_ids.make_label "for" in
+      let new_id = Unique_ids.make_label ctx.ids "for" in
       For
         {
           for_loop with
@@ -46,7 +46,7 @@ let rec label_statement (ctx : Context.t) ~break ~continue = function
           id = new_id;
         }
   | Switch sw ->
-      let new_id = Unique_ids.make_label "switch" in
+      let new_id = Unique_ids.make_label ctx.ids "switch" in
       let cases, default, body = collect_cases ctx sw.body in
       Switch
         {
@@ -74,7 +74,7 @@ let rec label_statement (ctx : Context.t) ~break ~continue = function
 (* Rewrite Case/Default nodes inside a switch body to Label nodes, collecting
    (value, label) pairs and the default target. Stops at nested switches,
    which own their own cases. *)
-and collect_cases ctx body =
+and collect_cases (ctx : Context.t) body =
   let cases = ref [] in
   let default = ref None in
   let seen_values = Hashtbl.create 8 in
@@ -89,13 +89,13 @@ and collect_cases ctx body =
         if Hashtbl.mem seen_values v then
           failwith (Printf.sprintf "Duplicate case value %Ld" v);
         Hashtbl.replace seen_values v ();
-        let label = Unique_ids.make_label "case" in
+        let label = Unique_ids.make_label ctx.ids "case" in
         cases := (v, label) :: !cases;
         Label (label, go s)
     | Default s ->
         if Option.is_some !default then
           failwith "Multiple default labels in switch";
-        let label = Unique_ids.make_label "default" in
+        let label = Unique_ids.make_label ctx.ids "default" in
         default := Some label;
         Label (label, go s)
     | Switch _ -> stmt

@@ -102,7 +102,7 @@ let rec resolve_exp id_map = function
 let resolve_optional_exp id_map = Option.map (resolve_exp id_map)
 
 (* add new local variable to current scope *)
-let resolve_local_var_helper id_map name storage_class =
+let resolve_local_var_helper (ctx : Context.t) id_map name storage_class =
   let _ =
     begin match StringMap.find_opt name id_map with
     | Some { from_current_block = true; has_linkage; _ } ->
@@ -117,7 +117,7 @@ let resolve_local_var_helper id_map name storage_class =
     if storage_class = Some Extern then
       { unique_name = name; from_current_block = true; has_linkage = true }
     else
-      let unique_name = Unique_ids.make_named_temporary name in
+      let unique_name = Unique_ids.make_named_temporary ctx.ids name in
       { unique_name; from_current_block = true; has_linkage = false }
   in
   let new_map = StringMap.add name entry id_map in
@@ -127,17 +127,17 @@ let rec resolve_init id_map = function
   | SingleInit e -> SingleInit (resolve_exp id_map e)
   | CompoundInit inits -> CompoundInit (List.map (resolve_init id_map) inits)
 
-let resolve_local_var_declaration id_map (vd : variable_declaration) =
+let resolve_local_var_declaration (ctx : Context.t) id_map (vd : variable_declaration) =
   let new_map, unique_name =
-    resolve_local_var_helper id_map vd.name vd.storage_class
+    resolve_local_var_helper ctx id_map vd.name vd.storage_class
   in
   let resolved_init = Option.map (resolve_init new_map) vd.init in
   (new_map, { vd with name = unique_name; init = resolved_init })
 
-let resolve_for_init id_map = function
+let resolve_for_init (ctx : Context.t) id_map = function
   | InitExp e -> (id_map, InitExp (resolve_optional_exp id_map e))
   | InitDecl d ->
-      let new_map, resolved_decl = resolve_local_var_declaration id_map d in
+      let new_map, resolved_decl = resolve_local_var_declaration ctx id_map d in
       (new_map, InitDecl resolved_decl)
 
 (* Labels have function scope: collect every label in a function body,
@@ -159,7 +159,7 @@ let rec collect_labels acc = function
   | Case (_, s) | Default s -> collect_labels acc s
   | _ -> acc
 
-let make_label_map body =
+let make_label_map (ctx : Context.t) body =
   let names = collect_labels [] body in
   let _, map =
     List.fold_left
@@ -167,55 +167,55 @@ let make_label_map body =
         if StringSet.mem name seen then
           failwith ("Duplicate label " ^ name);
         ( StringSet.add name seen,
-          StringMap.add name (Unique_ids.make_named_temporary name) map ))
+          StringMap.add name (Unique_ids.make_named_temporary ctx.ids name) map ))
       (StringSet.empty, StringMap.empty)
       names
   in
   map
 
-let rec resolve_statement ~label_map id_map = function
+let rec resolve_statement (ctx : Context.t) ~label_map id_map = function
   | Return exp -> Return (Option.map (resolve_exp id_map) exp)
   | Expression exp -> Expression (resolve_exp id_map exp)
   | If { condition; then_clause; else_clause } ->
       If
         {
           condition = resolve_exp id_map condition;
-          then_clause = resolve_statement ~label_map id_map then_clause;
+          then_clause = resolve_statement ctx ~label_map id_map then_clause;
           else_clause =
-            Option.map (resolve_statement ~label_map id_map) else_clause;
+            Option.map (resolve_statement ctx ~label_map id_map) else_clause;
         }
   | While { condition; body; id } ->
       While
         {
           condition = resolve_exp id_map condition;
-          body = resolve_statement ~label_map id_map body;
+          body = resolve_statement ctx ~label_map id_map body;
           id;
         }
   | DoWhile { body; condition; id } ->
       DoWhile
         {
-          body = resolve_statement ~label_map id_map body;
+          body = resolve_statement ctx ~label_map id_map body;
           condition = resolve_exp id_map condition;
           id;
         }
   | For { init; condition; post; body; id } ->
       let new_variable_map = copy_identifier_map id_map in
-      let id_map2, resolved_init = resolve_for_init new_variable_map init in
+      let id_map2, resolved_init = resolve_for_init ctx new_variable_map init in
       For
         {
           init = resolved_init;
           condition = resolve_optional_exp id_map2 condition;
           post = resolve_optional_exp id_map2 post;
-          body = resolve_statement ~label_map id_map2 body;
+          body = resolve_statement ctx ~label_map id_map2 body;
           id;
         }
   | Compound block ->
       let new_variable_map = copy_identifier_map id_map in
-      Compound (resolve_block ~label_map new_variable_map block)
+      Compound (resolve_block ctx ~label_map new_variable_map block)
   | Label (name, s) ->
       Label
         ( StringMap.find name label_map,
-          resolve_statement ~label_map id_map s )
+          resolve_statement ctx ~label_map id_map s )
   | Goto name -> (
       match StringMap.find_opt name label_map with
       | Some unique -> Goto unique
@@ -225,31 +225,31 @@ let rec resolve_statement ~label_map id_map = function
         {
           sw with
           condition = resolve_exp id_map sw.condition;
-          body = resolve_statement ~label_map id_map sw.body;
+          body = resolve_statement ctx ~label_map id_map sw.body;
         }
   | Case (e, s) ->
-      Case (resolve_exp id_map e, resolve_statement ~label_map id_map s)
-  | Default s -> Default (resolve_statement ~label_map id_map s)
+      Case (resolve_exp id_map e, resolve_statement ctx ~label_map id_map s)
+  | Default s -> Default (resolve_statement ctx ~label_map id_map s)
   | (Null | Break _ | Continue _) as s -> s
 
-and resolve_block_item ~label_map id_map = function
+and resolve_block_item (ctx : Context.t) ~label_map id_map = function
   | S s ->
-      let resolved_s = resolve_statement ~label_map id_map s in
+      let resolved_s = resolve_statement ctx ~label_map id_map s in
       (id_map, S resolved_s)
   | D d ->
-      let new_map, resolved_d = resolve_local_declaration id_map d in
+      let new_map, resolved_d = resolve_local_declaration ctx id_map d in
       (new_map, D resolved_d)
 
-and resolve_block ~label_map id_map (Block items) =
+and resolve_block (ctx : Context.t) ~label_map id_map (Block items) =
   let _, resolved_items =
-    List.fold_left_map (resolve_block_item ~label_map) id_map items
+    List.fold_left_map (resolve_block_item ctx ~label_map) id_map items
   in
   Block resolved_items
 
-and resolve_local_declaration id_map = function
+and resolve_local_declaration (ctx : Context.t) id_map = function
   | VarDecl var_id ->
       let new_map, resolved_var_id =
-        resolve_local_var_declaration id_map var_id
+        resolve_local_var_declaration ctx id_map var_id
       in
       (new_map, VarDecl resolved_var_id)
   | FunDecl { body = Some _; _ } ->
@@ -257,22 +257,22 @@ and resolve_local_declaration id_map = function
   | FunDecl { storage_class = Some Static; _ } ->
       failwith "static keyword not allowed on local function declaration"
   | FunDecl fd ->
-      let new_map, resolved_fd = resolve_function_declaration id_map fd in
+      let new_map, resolved_fd = resolve_function_declaration ctx id_map fd in
       (new_map, FunDecl resolved_fd)
   | StructDecl _ as d -> (id_map, d)
   | TypedefDecl _ as d -> (id_map, d)
   | EnumDecl _ as d -> (id_map, d)
 
-and resolve_params id_map =
+and resolve_params (ctx : Context.t) id_map =
   let resolve_param_helper new_map (param_name, t) =
     let new_map, unique_name =
-      resolve_local_var_helper new_map param_name None
+      resolve_local_var_helper ctx new_map param_name None
     in
     (new_map, (unique_name, t))
   in
   List.fold_left_map resolve_param_helper id_map
 
-and resolve_function_declaration id_map fn =
+and resolve_function_declaration (ctx : Context.t) id_map fn =
   match StringMap.find_opt fn.name id_map with
   (* declaraed as variable not function, which do not have external linkage *)
   | Some { from_current_block = true; has_linkage = false; _ } ->
@@ -283,14 +283,16 @@ and resolve_function_declaration id_map fn =
       in
       let new_map = StringMap.add fn.name new_entry id_map in
       let inner_map = copy_identifier_map new_map in
-      let inner_map1, resolved_params = resolve_params inner_map fn.params in
+      let inner_map1, resolved_params =
+        resolve_params ctx inner_map fn.params
+      in
       let label_map =
         match fn.body with
-        | Some block -> make_label_map (Compound block)
+        | Some block -> make_label_map ctx (Compound block)
         | None -> StringMap.empty
       in
       let resolved_body =
-        Option.map (resolve_block ~label_map inner_map1) fn.body
+        Option.map (resolve_block ctx ~label_map inner_map1) fn.body
       in
       (new_map, { fn with params = resolved_params; body = resolved_body })
 
@@ -303,9 +305,9 @@ let resolve_file_scope_variable_declaration id_map
   in
   (new_map, vd)
 
-let resolve_global_declaration id_map = function
+let resolve_global_declaration (ctx : Context.t) id_map = function
   | FunDecl fd ->
-      let id_map1, fd = resolve_function_declaration id_map fd in
+      let id_map1, fd = resolve_function_declaration ctx id_map fd in
       (id_map1, FunDecl fd)
   | VarDecl vd ->
       let id_map1, resolved_vd =
@@ -316,8 +318,8 @@ let resolve_global_declaration id_map = function
   | TypedefDecl _ as d -> (id_map, d)
   | EnumDecl _ as d -> (id_map, d)
 
-let resolve (Program decls) =
+let resolve (ctx : Context.t) (Program decls) =
   let _, resolved_decls =
-    List.fold_left_map resolve_global_declaration StringMap.empty decls
+    List.fold_left_map (resolve_global_declaration ctx) StringMap.empty decls
   in
   Program resolved_decls

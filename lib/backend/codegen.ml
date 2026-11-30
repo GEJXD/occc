@@ -151,7 +151,7 @@ let magic_const_pseudo (ctx : Context.t) magic size m =
   | Some p -> p
   | None ->
       let t = if size = Assembly.Quadword then Types.Long else Types.Int in
-      let p = Unique_ids.make_named_temporary "magic" in
+      let p = Unique_ids.make_named_temporary ctx.ids "magic" in
       Symbols.add_automatic_var ctx.symbols p ~t;
       Hashtbl.replace magic.consts (size, m) p;
       magic.loads :=

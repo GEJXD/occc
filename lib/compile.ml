@@ -9,7 +9,7 @@ let run_parse ctx tokens =
   ast
 
 let run_validate ctx ast =
-  let resolved = Resolve.resolve ast in
+  let resolved = Resolve.resolve ctx ast in
   let typed = Typecheck.typecheck ctx resolved in
   Label_loops.label_loops ctx typed
 

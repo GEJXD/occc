@@ -166,7 +166,7 @@ let rec typecheck_exp (ctx : Context.t) = function
       Cast (t, e)
   | StringLiteral s ->
       (* lower to a private static char array holding the bytes and a NUL *)
-      let name = Unique_ids.make_label "string" in
+      let name = Unique_ids.make_label ctx.ids "string" in
       let t = Types.Array (Types.Char, String.length s + 1) in
       let pieces =
         List.init (String.length s)
