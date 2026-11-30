@@ -133,9 +133,13 @@ With `-O1`, a TACKY-level optimization pipeline runs to a fixed point:
 - Common subexpression elimination, redundant load elimination and
   store-to-load forwarding (forward must-analysis; stores and calls
   invalidate loads and aliasable expressions)
-- Function inlining: small scalar direct calls are expanded in place (bounded
-  recursive depth and a global growth budget); aggregates stay out-of-line
-  because the ABI already passes them in registers
+- Function inlining: small direct calls are expanded in place (bounded
+  recursive depth and a global growth budget), including aggregate
+  arguments/returns whose copies are then scalarized
+- Scalar replacement of aggregates: local structs/arrays that are never
+  address-taken, passed by reference, returned, or accessed at a variable
+  index are split into per-member scalar temporaries, eliminating chunk
+  copies (this is what makes aggregate inlining pay off)
 - Loop rotation: a top-tested loop guarded by a single comparison becomes
   bottom-tested, removing the unconditional back-jump
 - Jump threading through empty labels
