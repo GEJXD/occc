@@ -1,5 +1,4 @@
 val typecheck : Ast.t -> Ast.t
-val reset : unit -> unit
 
 (* Type of a (possibly cast-annotated) expression; used by TACKY generation
    to size operands and lower conversions. *)

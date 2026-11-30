@@ -9,8 +9,7 @@
 let reset () =
   Symbols.reset ();
   Types.reset_structs ();
-  Unique_ids.reset ();
-  Typecheck.reset ()
+  Unique_ids.reset ()
 
 (* Run [f] starting from a clean compilation state, and leave a clean state
    behind afterwards. Useful for tests and for embedding one compilation inside

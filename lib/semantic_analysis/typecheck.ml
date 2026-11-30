@@ -149,10 +149,6 @@ let convert_to e t =
 (* Integer promotion: char- and short-sized operands become int. *)
 let promote_exp e = convert_to e (Types.promote (get_type e))
 
-(* Return statements convert to the enclosing function's return type. *)
-let current_ret_type = ref Types.Int
-
-let reset () = current_ret_type := Types.Int
 
 let rec typecheck_exp = function
   | Constant _ as c -> c
@@ -369,43 +365,43 @@ and check_modifiable e =
   check_scalar_operand (get_type e);
   e
 
-let rec typecheck_block ?switch_ct (Block blk) =
-  Block (List.map (typecheck_block_item ?switch_ct) blk)
+let rec typecheck_block ~ret_type ?switch_ct (Block blk) =
+  Block (List.map (typecheck_block_item ~ret_type ?switch_ct) blk)
 
-and typecheck_block_item ?switch_ct = function
-  | S s -> S (typecheck_statement ?switch_ct s)
+and typecheck_block_item ~ret_type ?switch_ct = function
+  | S s -> S (typecheck_statement ~ret_type ?switch_ct s)
   | D d -> D (typecheck_local_decl d)
 
-and typecheck_statement ?switch_ct = function
+and typecheck_statement ~ret_type ?switch_ct = function
   | Return None ->
-      if !current_ret_type <> Types.Void then
+      if ret_type <> Types.Void then
         failwith "return without a value in non-void function";
       Return None
   | Return (Some e) ->
-      if !current_ret_type = Types.Void then
+      if ret_type = Types.Void then
         failwith "return with a value in void function";
-      Return (Some (convert_to (typecheck_exp e) !current_ret_type))
+      Return (Some (convert_to (typecheck_exp e) ret_type))
   | Expression e -> Expression (typecheck_exp e)
   | If { condition; then_clause; else_clause } ->
       If
         {
           condition = typecheck_cond condition;
-          then_clause = typecheck_statement ?switch_ct then_clause;
+          then_clause = typecheck_statement ~ret_type ?switch_ct then_clause;
           else_clause =
-            Option.map (typecheck_statement ?switch_ct) else_clause;
+            Option.map (typecheck_statement ~ret_type ?switch_ct) else_clause;
         }
-  | Compound blk -> Compound (typecheck_block ?switch_ct blk)
+  | Compound blk -> Compound (typecheck_block ~ret_type ?switch_ct blk)
   | While { condition; body; id } ->
       While
         {
           condition = typecheck_cond condition;
-          body = typecheck_statement ?switch_ct body;
+          body = typecheck_statement ~ret_type ?switch_ct body;
           id;
         }
   | DoWhile { body; condition; id } ->
       DoWhile
         {
-          body = typecheck_statement ?switch_ct body;
+          body = typecheck_statement ~ret_type ?switch_ct body;
           condition = typecheck_cond condition;
           id;
         }
@@ -423,10 +419,10 @@ and typecheck_statement ?switch_ct = function
           init;
           condition = Option.map typecheck_cond condition;
           post = Option.map typecheck_exp post;
-          body = typecheck_statement ?switch_ct body;
+          body = typecheck_statement ~ret_type ?switch_ct body;
           id;
         }
-  | Label (name, s) -> Label (name, typecheck_statement ?switch_ct s)
+  | Label (name, s) -> Label (name, typecheck_statement ~ret_type ?switch_ct s)
   | Goto _ as s -> s
   | Switch sw ->
       let condition = typecheck_exp sw.condition in
@@ -437,7 +433,7 @@ and typecheck_statement ?switch_ct = function
         {
           sw with
           condition = convert_to condition ct;
-          body = typecheck_statement ~switch_ct:ct sw.body;
+          body = typecheck_statement ~ret_type ~switch_ct:ct sw.body;
         }
   | Case (label, s) -> (
       match switch_ct with
@@ -450,12 +446,12 @@ and typecheck_statement ?switch_ct = function
           | Some (v, _) ->
               Case
                 ( Constant (Types.normalize ct v, ct),
-                  typecheck_statement ~switch_ct:ct s )
+                  typecheck_statement ~ret_type ~switch_ct:ct s )
           | None -> failwith "Case label does not reduce to an integer constant"))
   | Default s -> (
       match switch_ct with
       | None -> failwith "Default label not within a switch statement"
-      | Some ct -> Default (typecheck_statement ~switch_ct:ct s))
+      | Some ct -> Default (typecheck_statement ~ret_type ~switch_ct:ct s))
   | (Null | Break _ | Continue _) as s -> s
 
 and typecheck_local_decl = function
@@ -797,13 +793,7 @@ and typecheck_fn_decl ({ name; ret_type; params; body; storage_class } as fd) =
     params;
   if has_body then
     List.iter (fun (p, t) -> Symbols.add_automatic_var p ~t) params;
-  let prev_ret = !current_ret_type in
-  current_ret_type := ret_type;
-  let body =
-    Fun.protect
-      ~finally:(fun () -> current_ret_type := prev_ret)
-      (fun () -> Option.map typecheck_block body)
-  in
+  let body = Option.map (typecheck_block ~ret_type) body in
   { fd with params; body }
 
 let typecheck_file_scope_var_decl ({ name; t; init; storage_class } as vd) =

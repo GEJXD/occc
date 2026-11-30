@@ -1664,10 +1664,7 @@ let test_unreachable _ =
     (Tacky_opt.eliminate_unreachable body)
 
 let validate_unit src =
-  Symbols.reset ();
-  Unique_ids.reset ();
-  Types.reset_structs ();
-  Typecheck.reset ();
+  Context.reset ();
   let ast = Parser.parser (Lexer.lexer src) in
   let resolved = Resolve.resolve ast in
   let typed =
