@@ -1212,6 +1212,35 @@ skip:
     nl();
     return 0;
 |} );
+    ( "magic_div",
+      wide_prog
+        {|
+    int iv[] = {-2147483647 - 1, -2147483646, -1025, -7, -1, 0, 1, 7, 1025, 2147483647};
+    int ds[] = {3, 5, 7, 9, 10, 11, 13, 100, 1000000007, 2147483647,
+                -3, -7, -10, -1000000007, 6, 12, 255};
+    unsigned uv[] = {0u, 1u, 7u, 2147483648u, 4294967295u};
+    unsigned uds[] = {3u, 5u, 7u, 9u, 10u, 11u, 1000000007u, 4294967295u, 6u, 12u, 255u};
+    long lv[] = {-9223372036854775807L - 1L, -9223372036854775806L, -7L, -1L, 0L, 1L, 7L, 9223372036854775807L};
+    long lds[] = {3L, 7L, 10L, 1000000007L, -3L, -7L, -1000000007L, 6L, 123456789012345L, 9223372036854775807L};
+    unsigned long ulv[] = {0UL, 1UL, 7UL, 9223372036854775808UL, 18446744073709551615UL};
+    unsigned long ulds[] = {3UL, 7UL, 10UL, 1000000007UL, 6UL, 123456789012345UL, 18446744073709551615UL};
+    unsigned long acc = 0;
+    for (int i = 0; i < 10; i++)
+        for (int j = 0; j < 17; j++)
+            acc += (unsigned long)(iv[i] / ds[j]) + (unsigned long)(iv[i] % ds[j]);
+    for (int i = 0; i < 5; i++)
+        for (int j = 0; j < 11; j++)
+            acc += uv[i] / uds[j] + uv[i] % uds[j];
+    for (int i = 0; i < 8; i++)
+        for (int j = 0; j < 10; j++)
+            acc += (unsigned long)(lv[i] / lds[j]) + (unsigned long)(lv[i] % lds[j]);
+    for (int i = 0; i < 5; i++)
+        for (int j = 0; j < 7; j++)
+            acc += ulv[i] / ulds[j] + ulv[i] % ulds[j];
+    print_ulong(acc);
+    nl();
+    return 0;
+|} );
   ]
 
 (* Helper declarations/definitions injected for specific programs. *)

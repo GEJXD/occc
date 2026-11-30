@@ -31,6 +31,7 @@ let run_codegen src_file tacky =
   in
   let asm = Replace_pseudos.replace_pseudos asm in
   let asm = Instruction_fixup.fixup_program asm in
+  let asm = Peephole.optimize_program asm in
   if !Settings.debug then
     Emit.emit (Filename.chop_extension src_file ^ ".postalloc.debug.s") asm;
   asm

@@ -84,6 +84,36 @@ let rec fixup_instruction instr =
       [ Lea (src, Reg R10); Mov (Quadword, Reg R10, dst) ]
   | Idiv (size, Imm i) -> [ Mov (size, Imm i, Reg R10); Idiv (size, Reg R10) ]
   | Div (size, Imm i) -> [ Mov (size, Imm i, Reg R10); Div (size, Reg R10) ]
+  | MulHigh (size, Imm i) ->
+      [ Mov (size, Imm i, Reg R10); MulHigh (size, Reg R10) ]
+  | UMulHigh (size, Imm i) ->
+      [ Mov (size, Imm i, Reg R10); UMulHigh (size, Reg R10) ]
+  (* test needs a register or memory operand pair; only register tests are
+     generated, but guard the memory forms anyway *)
+  | Test (size, ((Stack _ | Data _ | Mem _) as op)) ->
+      [ Cmp (size, Imm 0L, op) ]
+  | LeaIndexed (base, index, scale, dst) ->
+      let is_reg = function Reg _ -> true | _ -> false in
+      let prep =
+        match (base, index) with
+        | Reg _, Reg _ -> ([], base, index)
+        | Reg R11, _ ->
+            ( [ Mov (Quadword, Reg R11, Reg R10); Mov (Quadword, index, Reg R11) ],
+              Reg R10, Reg R11 )
+        | Reg _, _ -> ([ Mov (Quadword, index, Reg R11) ], base, Reg R11)
+        | _, Reg R10 ->
+            ( [ Mov (Quadword, Reg R10, Reg R11); Mov (Quadword, base, Reg R10) ],
+              Reg R10, Reg R11 )
+        | _, Reg _ -> ([ Mov (Quadword, base, Reg R10) ], Reg R10, index)
+        | _, _ ->
+            ( [ Mov (Quadword, base, Reg R10); Mov (Quadword, index, Reg R11) ],
+              Reg R10, Reg R11 )
+      in
+      let instrs, b, i = prep in
+      if is_reg dst then instrs @ [ LeaIndexed (b, i, scale, dst) ]
+      else
+        instrs
+        @ [ LeaIndexed (b, i, scale, Reg R10); Mov (Quadword, Reg R10, dst) ]
   (* quadword binary ops take sign-extended 32-bit immediates only *)
   | Binary ({ size = Quadword; src = Imm i; _ } as r) when not (fits_signed32 i) ->
       Mov (Quadword, Imm i, Reg R10)
@@ -110,7 +140,12 @@ let rec fixup_instruction instr =
   | Cmp (size, ((Stack _ | Data _) as src), ((Stack _ | Data _) as dst)) ->
       [ Mov (size, src, Reg R10); Cmp (size, Reg R10, dst) ]
   | Cmp (size, src, Imm i) ->
-      [ Mov (size, Imm i, Reg R11); Cmp (size, src, Reg R11) ]
+      (* x86 cmp takes an immediate only as its first operand; materialize
+         a second-operand immediate, avoiding the register holding src *)
+      let scratch =
+        match src with Reg R11 | Mem R11 -> Reg R10 | _ -> Reg R11
+      in
+      [ Mov (size, Imm i, scratch); Cmp (size, src, scratch) ]
   | other -> [ other ]
 
 let fixup_tl = function
@@ -132,8 +167,8 @@ let fixup_tl = function
       (* an odd number of callee-saved pushes misaligns rsp by 8; compensate
          so rsp stays 16-byte aligned at call sites *)
       let frame = if n_callee mod 2 = 1 then frame + 8 else frame in
-      Function
-        { name; global; instructions = AllocateStack frame :: shifted }
+      let prologue = if frame = 0 then [] else [ AllocateStack frame ] in
+      Function { name; global; instructions = prologue @ shifted }
   | static_var -> static_var
 
 let fixup_program (Program top_levels) =

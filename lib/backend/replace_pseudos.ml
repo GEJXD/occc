@@ -61,6 +61,15 @@ let replace_pseudo_in_instruction state = function
   | Div (size, operand) ->
       let state1, new_oper = replace_operand state operand in
       (state1, Div (size, new_oper))
+  | Test (size, operand) ->
+      let state1, new_oper = replace_operand state operand in
+      (state1, Test (size, new_oper))
+  | MulHigh (size, operand) ->
+      let state1, new_oper = replace_operand state operand in
+      (state1, MulHigh (size, new_oper))
+  | UMulHigh (size, operand) ->
+      let state1, new_oper = replace_operand state operand in
+      (state1, UMulHigh (size, new_oper))
   | SignExtend r ->
       let state1, new_src = replace_operand state r.src in
       let state2, new_dst = replace_operand state1 r.dst in
@@ -81,6 +90,11 @@ let replace_pseudo_in_instruction state = function
       let state1, new_src = replace_operand state src in
       let state2, new_dst = replace_operand state1 dst in
       (state2, Lea (new_src, new_dst))
+  | LeaIndexed (base, index, scale, dst) ->
+      let state1, new_base = replace_operand state base in
+      let state2, new_index = replace_operand state1 index in
+      let state3, new_dst = replace_operand state2 dst in
+      (state3, LeaIndexed (new_base, new_index, scale, new_dst))
   | SetCC (code, op) ->
       let state1, new_op = replace_operand state op in
       (state1, SetCC (code, new_op))

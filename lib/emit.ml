@@ -161,6 +161,11 @@ let emit_instruction chan used = function
   | Lea (src, dst) ->
       Printf.fprintf chan "\tleaq %s, %s\n"
         (show_operand Quadword src) (show_operand Quadword dst)
+  | LeaIndexed (base, index, scale, dst) ->
+      Printf.fprintf chan "\tleaq (%s,%s,%d), %s\n"
+        (show_reg Quadword (match base with Reg r -> r | _ -> failwith "Internal error: lea base"))
+        (show_reg Quadword (match index with Reg r -> r | _ -> failwith "Internal error: lea index"))
+        scale (show_operand Quadword dst)
   | Unary (op, size, dst) ->
       Printf.fprintf chan "\t%s %s\n"
         (show_unary_instruction op size)
@@ -191,6 +196,15 @@ let emit_instruction chan used = function
   | Cdq Longword -> Printf.fprintf chan "\tcdq\n"
   | Cdq Quadword -> Printf.fprintf chan "\tcqo\n"
   | Cdq (Byte | Word) -> failwith "Internal error: narrow dividend"
+  | Test (size, operand) ->
+      Printf.fprintf chan "\ttest%s %s, %s\n" (size_suffix size)
+        (show_operand size operand) (show_operand size operand)
+  | MulHigh (size, operand) ->
+      Printf.fprintf chan "\timul%s %s\n" (size_suffix size)
+        (show_operand size operand)
+  | UMulHigh (size, operand) ->
+      Printf.fprintf chan "\tmul%s %s\n" (size_suffix size)
+        (show_operand size operand)
   | SignExtend _ | ZeroExtend _ ->
       failwith "Internal error: conversions must be lowered by fixup"
   | Movsx (ss, ds, src, dst) ->

@@ -51,6 +51,11 @@ let uses_defs instr =
   | Cmp (_, a, b) -> (nodes_of_operands [ a; b ], [])
   | Idiv (_, op) | Div (_, op) ->
       (hard AX :: nodes_of_operands [ op ], [ hard AX; hard DX ])
+  | Test (_, op) -> (nodes_of_operands [ op ], [])
+  | MulHigh (_, op) | UMulHigh (_, op) ->
+      (hard AX :: nodes_of_operands [ op ], [ hard AX; hard DX ])
+  | LeaIndexed (base, index, _, dst) ->
+      (nodes_of_operands [ base; index ], nodes_of_operands [ dst ])
   | Cdq _ -> ([ hard AX ], [ hard DX ])
   | SignExtend { src; dst; _ } | ZeroExtend { src; dst; _ } ->
       (nodes_of_operands [ src ], nodes_of_operands [ dst ])
@@ -225,6 +230,10 @@ let rewrite_instruction colors instr =
   | Lea (a, b) -> Lea (f a, f b)
   | Push a -> Push (f a)
   | CallIndirect a -> CallIndirect (f a)
+  | Test (s, a) -> Test (s, f a)
+  | MulHigh (s, a) -> MulHigh (s, f a)
+  | UMulHigh (s, a) -> UMulHigh (s, f a)
+  | LeaIndexed (a, b, s, c) -> LeaIndexed (f a, f b, s, f c)
   | (Jmp _ | JmpCC _ | Label _ | Cdq _ | AllocateStack _ | DeallocateStack _
     | Call _ | Ret) as i ->
       i

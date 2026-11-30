@@ -46,6 +46,170 @@ let convert_cond_code op t =
   | Tacky.GreaterOrEqual -> if signed then Assembly.GE else Assembly.AE
   | _ -> failwith "Internal error: not a condition op"
 
+(* ---- Division by constants via magic numbers ----
+   Generators follow the libdivide reference (Hacker's Delight); verified
+   exhaustively at narrow widths and against random/edge dividends at 32/64. *)
+
+let wrap_bits w v =
+  if w = 64 then v else Int64.logand v (Int64.sub (Int64.shift_left 1L w) 1L)
+
+let sign_extend_bits w v =
+  if w = 64 then v else Int64.of_int32 (Int64.to_int32 v)
+
+let is_pow2_bits v = v <> 0L && Int64.logand v (Int64.sub v 1L) = 0L
+
+(* (multiplier, post-shift) for signed w-bit division by d; d is not 0, ±1
+   or ±2^k. Codegen: q = mulhs(n, M); if d>0 && M<0 add n; if d<0 && M>0
+   subtract n; q >>= s; q -= q >> (w-1). *)
+let signed_magic w d =
+  let open Int64 in
+  let abs_d = abs d in
+  let initial = shift_left 1L (w - 1) in
+  let exponent = ref (w - 1) in
+  let tmp = wrap_bits w (add initial (if d < 0L then 1L else 0L)) in
+  let anc = wrap_bits w (sub (sub tmp 1L) (unsigned_rem tmp abs_d)) in
+  let q1 = ref (unsigned_div initial anc) and r1 = ref (unsigned_rem initial anc) in
+  let q2 = ref (unsigned_div initial abs_d) and r2 = ref (unsigned_rem initial abs_d) in
+  let continue = ref true in
+  while !continue do
+    incr exponent;
+    q1 := wrap_bits w (mul !q1 2L);
+    r1 := wrap_bits w (mul !r1 2L);
+    if unsigned_compare !r1 anc >= 0 then (
+      q1 := wrap_bits w (add !q1 1L);
+      r1 := sub !r1 anc);
+    q2 := wrap_bits w (mul !q2 2L);
+    r2 := wrap_bits w (mul !r2 2L);
+    if unsigned_compare !r2 abs_d >= 0 then (
+      q2 := wrap_bits w (add !q2 1L);
+      r2 := sub !r2 abs_d);
+    let delta = sub abs_d !r2 in
+    continue := unsigned_compare !q1 delta < 0 || (!q1 = delta && !r1 = 0L)
+  done;
+  let m = add !q2 1L in
+  let m = if d < 0L then neg m else m in
+  (sign_extend_bits w m, !exponent - w)
+
+(* (multiplier, pre-shift, post-shift, saturated-increment) for unsigned
+   w-bit division by positive non-power-of-two d. *)
+let rec unsigned_magic w num_bits d =
+  let open Int64 in
+  let extra_shift = w - num_bits in
+  let initial = shift_left 1L (w - 1) in
+  let q = ref (unsigned_div initial d) and r = ref (unsigned_rem initial d) in
+  let ceil_log2_d =
+    let rec go tmp acc =
+      if tmp = 0L then acc else go (shift_right_logical tmp 1) (acc + 1)
+    in
+    go d 0
+  in
+  let down_m = ref 0L and down_e = ref 0 and has_down = ref false in
+  let exponent = ref 0 in
+  let rec loop () =
+    if unsigned_compare !r (sub d !r) >= 0 then (
+      q := wrap_bits w (add (mul !q 2L) 1L);
+      r := wrap_bits w (sub (mul !r 2L) d))
+    else (
+      q := wrap_bits w (mul !q 2L);
+      r := wrap_bits w (mul !r 2L));
+    if
+      !exponent + extra_shift >= ceil_log2_d
+      || unsigned_compare (sub d !r) (shift_left 1L (!exponent + extra_shift)) <= 0
+    then ()
+    else begin
+      if (not !has_down)
+         && unsigned_compare !r (shift_left 1L (!exponent + extra_shift)) <= 0
+      then (
+        has_down := true;
+        down_m := !q;
+        down_e := !exponent);
+      incr exponent;
+      loop ()
+    end
+  in
+  loop ();
+  if !exponent < ceil_log2_d then (wrap_bits w (add !q 1L), 0, !exponent, false)
+  else if logand d 1L = 1L then (!down_m, 0, !down_e, true)
+  else
+    let pre = ref 0 and sd = ref d in
+    while logand !sd 1L = 0L do
+      sd := shift_right_logical !sd 1;
+      incr pre
+    done;
+    let m, _, post, _ = unsigned_magic w (num_bits - !pre) !sd in
+    (m, !pre, post, false)
+
+(* Emit n/d or n%d for constant d using high-half multiplies instead of idiv.
+   The quotient lands in DX; remainder is n - q*d. *)
+let magic_divide ~signed size width n dst d op =
+  let open Assembly in
+  let finish q =
+    if op = Tacky.Divide then q @ [ Mov (size, Reg DX, dst) ]
+    else
+      q
+      @ [
+          Mov (size, n, dst);
+          Binary { op = Mult; size; src = Imm d; dst = Reg DX };
+          Binary { op = Sub; size; src = Reg DX; dst };
+        ]
+  in
+  if signed then
+    let m, s = signed_magic width d in
+    let addback =
+      if d > 0L && m < 0L then
+        [ Binary { op = Add; size; src = n; dst = Reg DX } ]
+      else if d < 0L && m > 0L then
+        [ Binary { op = Sub; size; src = n; dst = Reg DX } ]
+      else []
+    in
+    let q =
+      [ Mov (size, n, Reg AX); MulHigh (size, Imm m) ]
+      @ addback
+      @ (if s > 0 then
+           [ Binary { op = Sar; size; src = Imm (Int64.of_int s); dst = Reg DX } ]
+         else [])
+      @ [
+          Mov (size, Reg DX, Reg R10);
+          Binary
+            { op = Sar; size; src = Imm (Int64.of_int (width - 1)); dst = Reg R10 };
+          Binary { op = Sub; size; src = Reg R10; dst = Reg DX };
+        ]
+    in
+    finish q
+  else
+    let m, pre, post, incr = unsigned_magic width width d in
+    let pre_instrs, n1 =
+      if pre > 0 then
+        ( [
+            Mov (size, n, Reg R10);
+            Binary { op = Shr; size; src = Imm (Int64.of_int pre); dst = Reg R10 };
+          ],
+          Reg R10 )
+      else ([], n)
+    in
+    let incr_instrs, n2 =
+      if incr then
+        ( [
+            Mov (size, n1, Reg R11);
+            Binary { op = Add; size; src = Imm 1L; dst = Reg R11 };
+            Cmp (size, Reg R11, n1);
+            Mov (size, Imm 0L, Reg DX);
+            SetCC (B, Reg DX);
+            Binary { op = Sub; size; src = Reg DX; dst = Reg R11 };
+          ],
+          Reg R11 )
+      else ([], n1)
+    in
+    let q =
+      pre_instrs @ incr_instrs
+      @ [ Mov (size, n2, Reg AX); UMulHigh (size, Imm m) ]
+      @
+      if post > 0 then
+        [ Binary { op = Shr; size; src = Imm (Int64.of_int post); dst = Reg DX } ]
+      else []
+    in
+    finish q
+
 (* ---- Struct calling convention (System V, integer eightbytes) ----
    A struct <= 16 bytes is passed/returned in 1-2 eightbyte registers; larger
    structs go on the stack and are returned via a hidden sret pointer. Struct
@@ -294,9 +458,12 @@ let convert_instruction = function
           Mov (size_of_val src, convert_val src, Mem R10);
         ]
   | Tacky.AddPtr { ptr; index; scale; dst } ->
-      let scale_instrs =
-        if scale = 1 then []
-        else
+      if scale = 1 || scale = 2 || scale = 4 || scale = 8 then
+        (* x86 addressing modes scale by 1/2/4/8 for free *)
+        Assembly.
+          [ LeaIndexed (convert_val ptr, convert_val index, scale, convert_val dst) ]
+      else
+        let scale_instrs =
           Assembly.
             [
               Binary
@@ -307,12 +474,12 @@ let convert_instruction = function
                   dst = Reg R10;
                 };
             ]
-      in
-      Assembly.
-        (Mov (Quadword, convert_val ptr, convert_val dst)
-         :: Mov (Quadword, convert_val index, Reg R10)
-         :: scale_instrs)
-      @ [ Binary { op = Add; size = Quadword; src = Reg R10; dst = convert_val dst } ]
+        in
+        Assembly.
+          (Mov (Quadword, convert_val ptr, convert_val dst)
+           :: Mov (Quadword, convert_val index, Reg R10)
+           :: scale_instrs)
+        @ [ Binary { op = Add; size = Quadword; src = Reg R10; dst = convert_val dst } ]
   | Tacky.Unary { op = Not; src; dst } ->
       let asm_src = convert_val src in
       let asm_dst = convert_val dst in
@@ -343,22 +510,36 @@ let convert_instruction = function
             ]
       | Tacky.Divide | Tacky.Mod ->
           let size = size_of_val src1 in
-          let signed = Types.is_signed (Tacky.type_of_val src1) in
-          let result_reg =
-            if op = Tacky.Divide then Assembly.AX else Assembly.DX
+          let t = Tacky.type_of_val src1 in
+          let signed = Types.is_signed t in
+          let width = 8 * Types.size t in
+          let magic_ok d =
+            d <> 0L && d <> 1L && width >= 32
+            &&
+            if signed then
+              d <> -1L && d <> Int64.min_int && not (is_pow2_bits d)
+              && not (d < 0L && is_pow2_bits (Int64.neg d))
+            else not (is_pow2_bits d)
           in
-          let prep_dividend =
-            if signed then Assembly.[ Mov (size, asm_src1, Reg AX); Cdq size ]
-            else
-              (* zero-extend the dividend into DX:AX *)
-              Assembly.[ Mov (size, asm_src1, Reg AX); Mov (size, Imm 0L, Reg DX) ]
-          in
-          let div_instr =
-            if signed then Assembly.Idiv (size, asm_src2)
-            else Assembly.Div (size, asm_src2)
-          in
-          prep_dividend @ [ div_instr ]
-          @ Assembly.[ Mov (size, Reg result_reg, asm_dst) ]
+          (match src2 with
+          | Tacky.Constant (d, _) when !Settings.opt_level >= 1 && magic_ok d ->
+              magic_divide ~signed size width asm_src1 asm_dst d op
+          | _ ->
+              let result_reg =
+                if op = Tacky.Divide then Assembly.AX else Assembly.DX
+              in
+              let prep_dividend =
+                if signed then Assembly.[ Mov (size, asm_src1, Reg AX); Cdq size ]
+                else
+                  (* zero-extend the dividend into DX:AX *)
+                  Assembly.[ Mov (size, asm_src1, Reg AX); Mov (size, Imm 0L, Reg DX) ]
+              in
+              let div_instr =
+                if signed then Assembly.Idiv (size, asm_src2)
+                else Assembly.Div (size, asm_src2)
+              in
+              prep_dividend @ [ div_instr ]
+              @ Assembly.[ Mov (size, Reg result_reg, asm_dst) ])
       (* shl and shr only permit %cl or an immediate as the count operand *)
       | Tacky.ShiftLeft | Tacky.ShiftRight ->
           let size = size_of_val dst in

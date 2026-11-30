@@ -32,6 +32,7 @@
   unique_ids
   replace_pseudos
   instruction_fixup
+  peephole
   resolve
   label_loops
   typecheck

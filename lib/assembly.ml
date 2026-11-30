@@ -48,6 +48,9 @@ type instruction =
   | Idiv of operand_size * operand (* signed div; only takes one operand *)
   | Div of operand_size * operand (* unsigned div *)
   | Cdq of operand_size (* cdq / cqo: sign-extend AX into DX:AX *)
+  | Test of operand_size * operand (* test op, op; flags for a zero check *)
+  | MulHigh of operand_size * operand (* signed one-operand imul; high half in DX *)
+  | UMulHigh of operand_size * operand (* unsigned one-operand mul; high half in DX *)
   (* conversions, lowered to Mov/Movsx/Movzx sequences by instruction fixup *)
   | SignExtend of {
       src_size : operand_size;
@@ -65,6 +68,7 @@ type instruction =
   | Movsx of operand_size * operand_size * operand * operand
   | Movzx of operand_size * operand_size * operand * operand
   | Lea of operand * operand (* address computation; src is Stack/Data *)
+  | LeaIndexed of operand * operand * int * operand (* dst = base + index*scale *)
   | AllocateStack of int (* subq %rsp *)
   | DeallocateStack of int (* addq %rsp *)
   | Push of operand
@@ -101,9 +105,12 @@ let operands_of_instruction = function
   | Cmp (_, a, b) -> [ a; b ]
   | SetCC (_, a) -> [ a ]
   | Idiv (_, a) | Div (_, a) -> [ a ]
+  | Test (_, a) -> [ a ]
+  | MulHigh (_, a) | UMulHigh (_, a) -> [ a ]
   | SignExtend { src; dst; _ } | ZeroExtend { src; dst; _ } -> [ src; dst ]
   | Movsx (_, _, a, b) | Movzx (_, _, a, b) | Lea (a, b) -> [ a; b ]
   | Push a -> [ a ]
+  | LeaIndexed (a, b, _, c) -> [ a; b; c ]
   | CallIndirect a -> [ a ]
   | Jmp _ | JmpCC _ | Label _ | Cdq _ | AllocateStack _ | DeallocateStack _
   | Call _ | Ret ->
@@ -136,8 +143,12 @@ let map_operands f instr =
   | ZeroExtend r -> ZeroExtend { r with src = f r.src; dst = f r.dst }
   | Movsx (ss, ds, a, b) -> Movsx (ss, ds, f a, f b)
   | Movzx (ss, ds, a, b) -> Movzx (ss, ds, f a, f b)
+  | Test (s, a) -> Test (s, f a)
+  | MulHigh (s, a) -> MulHigh (s, f a)
+  | UMulHigh (s, a) -> UMulHigh (s, f a)
   | Lea (a, b) -> Lea (f a, f b)
   | Push a -> Push (f a)
+  | LeaIndexed (a, b, s, c) -> LeaIndexed (f a, f b, s, f c)
   | CallIndirect a -> CallIndirect (f a)
   | (Jmp _ | JmpCC _ | Label _ | Cdq _ | AllocateStack _ | DeallocateStack _
     | Call _ | Ret) as i ->
