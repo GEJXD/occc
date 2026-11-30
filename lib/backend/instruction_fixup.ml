@@ -60,9 +60,13 @@ let rec fixup_instruction instr =
               Mov (dst_size, Reg R10, dst);
             ]
         else src_instrs @ [ Movzx (src_size, dst_size, src', dst) ]
-  (* quadword immediates beyond signed 32 bits need movabs into a register *)
+  (* quadword immediates beyond signed 32 bits need movabs; a register
+     destination takes it directly, otherwise route through a scratch that
+     does not hold an indirect destination's address *)
+  | Mov (Quadword, Imm i, Reg _) when not (fits_signed32 i) -> [ instr ]
   | Mov (Quadword, Imm i, dst) when not (fits_signed32 i) ->
-      [ Mov (Quadword, Imm i, Reg R10); Mov (Quadword, Reg R10, dst) ]
+      let scratch = if dst = Mem R10 then Reg R11 else Reg R10 in
+      [ Mov (Quadword, Imm i, scratch); Mov (Quadword, scratch, dst) ]
   (* narrow moves keep only the low bytes of the immediate (truncation) *)
   | Mov (size, Imm i, dst) when not (fits_imm size i) ->
       [ Mov (size, Imm (normalize_imm size i), dst) ]
@@ -74,7 +78,8 @@ let rec fixup_instruction instr =
   | Mov (size, Mem r, dst) when is_mem dst ->
       [ Mov (size, Mem r, Reg R11); Mov (size, Reg R11, dst) ]
   | Mov (size, src, Mem r) when is_mem src ->
-      [ Mov (size, src, Reg R11); Mov (size, Reg R11, Mem r) ]
+      let scratch = if r = R11 then Reg R10 else Reg R11 in
+      [ Mov (size, src, scratch); Mov (size, scratch, Mem r) ]
   | Lea (src, dst) when is_mem dst ->
       [ Lea (src, Reg R10); Mov (Quadword, Reg R10, dst) ]
   | Idiv (size, Imm i) -> [ Mov (size, Imm i, Reg R10); Idiv (size, Reg R10) ]

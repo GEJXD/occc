@@ -1,6 +1,6 @@
 (* TACKY-level optimizations. Each pass is a pure function over an instruction
-   list; [optimize_program] runs them to a fixed point. All constant arithmetic
-   reuses Const_eval so folding matches the 32-bit semantics of the target. *)
+   list; [optimize_program] runs them to a fixed point. Constant arithmetic
+   reuses Const_eval so folding matches C semantics at the operands' types. *)
 
 open Tacky
 module StringMap = Map.Make (String)
@@ -30,6 +30,32 @@ let to_ast_binop = function
   | LessOrEqual -> Ast.LessOrEqual
   | GreaterThan -> Ast.GreaterThan
   | GreaterOrEqual -> Ast.GreaterOrEqual
+
+let invert_comparison = function
+  | Equal -> NotEqual
+  | NotEqual -> Equal
+  | LessThan -> GreaterOrEqual
+  | LessOrEqual -> GreaterThan
+  | GreaterThan -> LessOrEqual
+  | GreaterOrEqual -> LessThan
+  | op -> op
+
+let is_comparison = function
+  | Equal | NotEqual | LessThan | LessOrEqual | GreaterThan | GreaterOrEqual ->
+      true
+  | _ -> false
+
+(* A variable a callee or a pointer store may change behind our back: statics
+   and anything whose address is taken. Function symbols are immutable. *)
+let is_mutable_var s =
+  match Symbols.get_opt s with
+  | Some { attrs = Symbols.StaticAttr _; _ } -> true
+  | _ -> Symbols.is_address_taken s
+
+let make_temp t =
+  let name = Unique_ids.make_temporary () in
+  Symbols.add_automatic_var name ~t;
+  name
 
 (* ---- Constant folding and constant-branch simplification ---- *)
 
@@ -66,97 +92,366 @@ let fold_constants body =
       | _ -> [ instr ])
     body
 
-(* ---- Copy propagation ---- *)
+(* ---- Algebraic simplification and strength reduction ---- *)
+
+let is_power_of_two v = v > 0L && Int64.logand v (Int64.sub v 1L) = 0L
+
+let log2_exact v =
+  let rec go n acc = if n = 1L then acc else go (Int64.shift_right_logical n 1) (acc + 1) in
+  go v 0
+
+let all_ones t = Types.normalize t (-1L)
+
+(* Rewrite one instruction using algebraic identities. [prev] is the preceding
+   instruction (after earlier rewrites), used to fuse unary-not and conditional
+   jumps with the comparison that feeds them. New temporaries are registered in
+   the symbol table like tacky_gen's. *)
+let simplify_instruction prev instr =
+  match instr with
+  | Binary { op; src1; src2; dst } -> (
+      let t = type_of_val src1 in
+      let width = 8 * Types.size t in
+      let signed = Types.is_signed t in
+      let copy src = [ Copy { src; dst } ] in
+      let const v = [ Copy { src = Constant (Types.normalize t v, t); dst } ] in
+      match (op, src1, src2) with
+      (* identities *)
+      | Add, _, Constant (0L, _) -> copy src1
+      | Add, Constant (0L, _), _ -> copy src2
+      | Subtract, _, Constant (0L, _) -> copy src1
+      | Subtract, Var a, Var b when a = b -> const 0L
+      | Multiply, _, Constant (1L, _) -> copy src1
+      | Multiply, Constant (1L, _), _ -> copy src2
+      | Multiply, _, Constant (0L, _) | Multiply, Constant (0L, _), _ ->
+          const 0L
+      | Multiply, _, Constant (v, _) when v = all_ones t ->
+          [ Unary { op = Negate; src = src1; dst } ]
+      | Multiply, Constant (v, _), _ when v = all_ones t ->
+          [ Unary { op = Negate; src = src2; dst } ]
+      | Divide, _, Constant (1L, _) -> copy src1
+      | Divide, _, Constant (-1L, _) when signed ->
+          [ Unary { op = Negate; src = src1; dst } ]
+      | Mod, _, Constant (1L, _) -> const 0L
+      | Mod, _, Constant (-1L, _) when signed -> const 0L
+      | BitAnd, _, Constant (0L, _) | BitAnd, Constant (0L, _), _ -> const 0L
+      | BitAnd, _, Constant (v, _) when v = all_ones t -> copy src1
+      | BitAnd, Constant (v, _), _ when v = all_ones t -> copy src2
+      | BitAnd, Var a, Var b when a = b -> copy src1
+      | BitOr, _, Constant (0L, _) -> copy src1
+      | BitOr, Constant (0L, _), _ -> copy src2
+      | BitOr, _, Constant (v, _) when v = all_ones t -> const (-1L)
+      | BitOr, Constant (v, _), _ when v = all_ones t -> const (-1L)
+      | BitOr, Var a, Var b when a = b -> copy src1
+      | BitXor, _, Constant (0L, _) -> copy src1
+      | BitXor, Constant (0L, _), _ -> copy src2
+      | BitXor, Var a, Var b when a = b -> const 0L
+      | BitXor, _, Constant (v, _) when v = all_ones t ->
+          [ Unary { op = Complement; src = src1; dst } ]
+      | BitXor, Constant (v, _), _ when v = all_ones t ->
+          [ Unary { op = Complement; src = src2; dst } ]
+      | (ShiftLeft | ShiftRight), _, Constant (0L, _) -> copy src1
+      (* multiply by a power of two becomes a shift *)
+      | Multiply, _, Constant (c, _) when is_power_of_two c && log2_exact c < width ->
+          [
+            Binary
+              { op = ShiftLeft; src1; src2 = Constant (Int64.of_int (log2_exact c), Types.Int); dst };
+          ]
+      | Multiply, Constant (c, _), _ when is_power_of_two c && log2_exact c < width ->
+          [
+            Binary
+              { op = ShiftLeft; src1 = src2; src2 = Constant (Int64.of_int (log2_exact c), Types.Int); dst };
+          ]
+      (* unsigned division / remainder by a power of two *)
+      | Divide, _, Constant (c, _)
+        when (not signed) && is_power_of_two c && log2_exact c < width ->
+          [
+            Binary
+              { op = ShiftRight; src1; src2 = Constant (Int64.of_int (log2_exact c), Types.Int); dst };
+          ]
+      | Mod, _, Constant (c, _)
+        when (not signed) && is_power_of_two c && log2_exact c < width ->
+          [
+            Binary
+              { op = BitAnd; src1; src2 = Constant (Int64.sub c 1L, t); dst };
+          ]
+      (* signed division by a power of two: round toward zero by biasing
+         negative dividends with (2^k - 1) before the arithmetic shift *)
+      | Divide, _, Constant (c, _)
+        when signed && is_power_of_two c && log2_exact c < width ->
+          let k = log2_exact c in
+          let sign = make_temp t in
+          let mask = make_temp t in
+          let biased = make_temp t in
+          [
+            Binary
+              { op = ShiftRight; src1; src2 = Constant (Int64.of_int (width - 1), Types.Int); dst = Var sign };
+            Binary
+              { op = BitAnd; src1 = Var sign; src2 = Constant (Int64.sub c 1L, t); dst = Var mask };
+            Binary { op = Add; src1; src2 = Var mask; dst = Var biased };
+            Binary
+              { op = ShiftRight; src1 = Var biased; src2 = Constant (Int64.of_int k, Types.Int); dst };
+          ]
+      (* signed remainder by a power of two: r = x - (x / 2^k) * 2^k *)
+      | Mod, _, Constant (c, _)
+        when signed && is_power_of_two c && log2_exact c < width ->
+          let k = log2_exact c in
+          let sign = make_temp t in
+          let mask = make_temp t in
+          let biased = make_temp t in
+          let q = make_temp t in
+          let qd = make_temp t in
+          [
+            Binary
+              { op = ShiftRight; src1; src2 = Constant (Int64.of_int (width - 1), Types.Int); dst = Var sign };
+            Binary
+              { op = BitAnd; src1 = Var sign; src2 = Constant (Int64.sub c 1L, t); dst = Var mask };
+            Binary { op = Add; src1; src2 = Var mask; dst = Var biased };
+            Binary
+              { op = ShiftRight; src1 = Var biased; src2 = Constant (Int64.of_int k, Types.Int); dst = Var q };
+            Binary
+              { op = ShiftLeft; src1 = Var q; src2 = Constant (Int64.of_int k, Types.Int); dst = Var qd };
+            Binary { op = Subtract; src1; src2 = Var qd; dst };
+          ]
+      (* self-comparisons are constant (no floating point on this target) *)
+      | (Equal | LessOrEqual | GreaterOrEqual), Var a, Var b when a = b ->
+          [ Copy { src = Constant (1L, Types.Int); dst } ]
+      | (NotEqual | LessThan | GreaterThan), Var a, Var b when a = b ->
+          [ Copy { src = Constant (0L, Types.Int); dst } ]
+      (* keep constants on the right so codegen emits cmp $imm, reg *)
+      | (Equal | NotEqual), Constant _, _ ->
+          [ Binary { op; src1 = src2; src2 = src1; dst } ]
+      | (LessThan | LessOrEqual | GreaterThan | GreaterOrEqual), Constant _, _ ->
+          [
+            Binary
+              { op = invert_comparison op; src1 = src2; src2 = src1; dst };
+          ]
+      | _ -> [ instr ])
+  | Unary { op = Not; src = Var s; dst } -> (
+      (* ! applied to a comparison result: invert the comparison instead *)
+      match prev with
+      | Some (Binary { op; src1; src2; dst = Var d }) when d = s && is_comparison op ->
+          [ Binary { op = invert_comparison op; src1; src2; dst } ]
+      | _ -> [ instr ])
+  | Unary { op = Complement; src = Var s; dst } -> (
+      match prev with
+      | Some (Unary { op = Complement; src; dst = Var d }) when d = s ->
+          [ Copy { src; dst } ]
+      | _ -> [ instr ])
+  | Unary { op = Negate; src = Var s; dst } -> (
+      match prev with
+      | Some (Unary { op = Negate; src; dst = Var d }) when d = s ->
+          [ Copy { src; dst } ]
+      | _ -> [ instr ])
+  | JumpIfZero (Var s, l) -> (
+      match prev with
+      | Some (Unary { op = Not; src; dst = Var d }) when d = s ->
+          [ JumpIfNotZero (src, l) ]
+      | _ -> [ instr ])
+  | JumpIfNotZero (Var s, l) -> (
+      match prev with
+      | Some (Unary { op = Not; src; dst = Var d }) when d = s ->
+          [ JumpIfZero (src, l) ]
+      | _ -> [ instr ])
+  | AddPtr { ptr; index = Constant (0L, _); dst; _ } -> [ Copy { src = ptr; dst } ]
+  | AddPtr { ptr; index = Constant (c, _); scale; dst } ->
+      (* constant byte offset: a plain add, which codegen folds into lea *)
+      let t = type_of_val ptr in
+      [
+        Binary
+          { op = Add; src1 = ptr; src2 = Constant (Int64.mul c (Int64.of_int scale), t); dst };
+      ]
+  | _ -> [ instr ]
+
+let simplify_algebra body =
+  let rec go prev acc = function
+    | [] -> List.rev acc
+    | i :: rest ->
+        let rewritten = simplify_instruction prev i in
+        let prev' = match List.rev rewritten with [] -> prev | last :: _ -> Some last in
+        go prev' (List.rev_append rewritten acc) rest
+  in
+  go None [] body
+
+(* ---- Copy / constant propagation (forward must-analysis) ----
+
+   A map var -> value records copies and constants that hold on every path to
+   a program point. Maps are intersected at merges; definitions kill entries;
+   calls and pointer stores purge anything a callee or alias could change. *)
 
 let propagate_copies body =
-  let map = ref StringMap.empty in
-  let lookup v =
-    match v with
-    | Var x -> (
-        match StringMap.find_opt x !map with Some v' -> v' | None -> v)
-    | Constant _ -> v
+  let arr = Array.of_list body in
+  let n = Array.length arr in
+  if n = 0 then []
+  else
+    let label_idx =
+      Array.fold_left
+        (fun (i, acc) instr ->
+          match instr with
+          | Label l -> (i + 1, StringMap.add l i acc)
+          | _ -> (i + 1, acc))
+        (0, StringMap.empty) arr
+      |> snd
+    in
+    let succ i =
+      let fallthrough = if i + 1 < n then [ i + 1 ] else [] in
+      match arr.(i) with
+      | Jump l -> (
+          match StringMap.find_opt l label_idx with
+          | Some j -> [ j ]
+          | None -> fallthrough)
+      | JumpIfZero (_, l) | JumpIfNotZero (_, l) -> (
+          match StringMap.find_opt l label_idx with
+          | Some j -> j :: fallthrough
+          | None -> fallthrough)
+      | Return _ -> []
+      | _ -> fallthrough
+    in
+    let preds = Array.make n [] in
+    for i = 0 to n - 1 do
+      List.iter (fun j -> preds.(j) <- i :: preds.(j)) (succ i)
+    done;
+    let lookup m v =
+      match v with
+      | Var x -> (
+          match StringMap.find_opt x m with Some v' -> v' | None -> v)
+      | Constant _ -> v
+    in
+    let kill m dst =
+      match dst with
+      | Var d -> StringMap.filter (fun k v -> k <> d && v <> Var d) m
+      | _ -> m
+    in
+    let trackable s = not (is_mutable_var s) in
+    let purge m =
+      StringMap.filter
+        (fun k v ->
+          trackable k && match v with Var y -> trackable y | Constant _ -> true)
+        m
+    in
+    let meet ms =
+      match ms with
+      | [] -> StringMap.empty
+      | m0 :: rest ->
+          List.fold_left
+            (fun acc m ->
+              StringMap.merge
+                (fun _ a b ->
+                  match (a, b) with Some x, Some y when x = y -> Some x | _ -> None)
+                acc m)
+            m0 rest
+    in
+    (* transfer: rewrite operands with the incoming map, produce the outgoing
+       map and the rewritten instruction *)
+    let transfer m instr =
+      match instr with
+      | Copy { src; dst } ->
+          let src' = lookup m src in
+          let m' = kill m dst in
+          let m'' =
+            match dst with
+            | Var d
+              when trackable d && src' <> Var d
+                   && type_of_val src' = type_of_val dst
+                   && (match src' with
+                      | Var y -> trackable y
+                      | Constant _ -> true) ->
+                StringMap.add d src' m'
+            | _ -> m'
+          in
+          (m'', Copy { src = src'; dst })
+      | Unary { op; src; dst } ->
+          (kill m dst, Unary { op; src = lookup m src; dst })
+      | Binary { op; src1; src2; dst } ->
+          ( kill m dst,
+            Binary { op; src1 = lookup m src1; src2 = lookup m src2; dst } )
+      | SignExtend { src; dst } ->
+          (kill m dst, SignExtend { src = lookup m src; dst })
+      | ZeroExtend { src; dst } ->
+          (kill m dst, ZeroExtend { src = lookup m src; dst })
+      | Truncate { src; dst } ->
+          (kill m dst, Truncate { src = lookup m src; dst })
+      | FunCall { f; args; dst } ->
+          ( purge (kill m dst),
+            FunCall { f = lookup m f; args = List.map (lookup m) args; dst } )
+      | AddrOf { src; dst } -> (kill m dst, AddrOf { src; dst })
+      | Load { src; dst } -> (kill m dst, Load { src = lookup m src; dst })
+      | Store { src; dst } ->
+          (purge m, Store { src = lookup m src; dst = lookup m dst })
+      | AddPtr { ptr; index; scale; dst } ->
+          ( kill m dst,
+            AddPtr { ptr = lookup m ptr; index = lookup m index; scale; dst } )
+      | Return v -> (m, Return (Option.map (lookup m) v))
+      | JumpIfZero (v, l) -> (m, JumpIfZero (lookup m v, l))
+      | JumpIfNotZero (v, l) -> (m, JumpIfNotZero (lookup m v, l))
+      | Jump l -> (m, Jump l)
+      | Label l -> (m, Label l)
+    in
+    let in_maps = Array.make n StringMap.empty in
+    let out_maps = Array.make n StringMap.empty in
+    let changed = ref true in
+    while !changed do
+      changed := false;
+      for i = 0 to n - 1 do
+        let incoming = meet (List.map (fun p -> out_maps.(p)) preds.(i)) in
+        let outgoing, _ = transfer incoming arr.(i) in
+        if
+          not (StringMap.equal Stdlib.( = ) incoming in_maps.(i))
+          || not (StringMap.equal Stdlib.( = ) outgoing out_maps.(i))
+        then changed := true;
+        in_maps.(i) <- incoming;
+        out_maps.(i) <- outgoing
+      done
+    done;
+    Array.mapi (fun i instr -> snd (transfer in_maps.(i) instr)) arr
+    |> Array.to_list
+
+(* ---- Jump threading ----
+
+   Retarget jumps through labels whose block is just another jump. *)
+
+let thread_jumps body =
+  let arr = Array.of_list body in
+  let n = Array.length arr in
+  (* label -> the label its block unconditionally jumps to, if any *)
+  let redirects =
+    let m = ref StringMap.empty in
+    for i = 0 to n - 1 do
+      match arr.(i) with
+      | Label l ->
+          let rec skip_labels j =
+            if j >= n then None
+            else
+              match arr.(j) with
+              | Label _ -> skip_labels (j + 1)
+              | Jump l' -> Some l'
+              | _ -> None
+          in
+          (match skip_labels (i + 1) with
+          | Some l' when l' <> l -> m := StringMap.add l l' !m
+          | _ -> ())
+      | _ -> ()
+    done;
+    !m
   in
-  let invalidate dst =
-    map := StringMap.filter (fun k v -> k <> dst && v <> Var dst) !map
+  let resolve l =
+    let rec go seen cur =
+      if StringSet.mem cur seen then cur (* cycle: leave it alone *)
+      else
+        match StringMap.find_opt cur redirects with
+        | Some next -> go (StringSet.add cur seen) next
+        | None -> cur
+    in
+    go StringSet.empty l
   in
-  let clear () = map := StringMap.empty in
-  let note_def dst = match dst with Var d -> invalidate d | _ -> () in
-  let rewrite instr =
-    match instr with
-    | Copy { src; dst } ->
-        let src' = lookup src in
-        note_def dst;
-        (match dst with
-        | Var d when src' <> Var d && type_of_val src' = type_of_val dst ->
-            (* never propagate across a type-changing copy: operand types
-               drive instruction selection downstream *)
-            map := StringMap.add d src' !map
-        | _ -> ());
-        Copy { src = src'; dst }
-    | Unary { op; src; dst } ->
-        let src' = lookup src in
-        note_def dst;
-        Unary { op; src = src'; dst }
-    | Binary { op; src1; src2; dst } ->
-        let s1 = lookup src1 in
-        let s2 = lookup src2 in
-        note_def dst;
-        Binary { op; src1 = s1; src2 = s2; dst }
-    | SignExtend { src; dst } ->
-        let src' = lookup src in
-        note_def dst;
-        SignExtend { src = src'; dst }
-    | ZeroExtend { src; dst } ->
-        let src' = lookup src in
-        note_def dst;
-        ZeroExtend { src = src'; dst }
-    | Truncate { src; dst } ->
-        let src' = lookup src in
-        note_def dst;
-        Truncate { src = src'; dst }
-    | FunCall { f; args; dst } ->
-        let f' = lookup f in
-        let args' = List.map lookup args in
-        note_def dst;
-        (* the callee may modify statics or anything reachable through a
-           pointer *)
-        clear ();
-        FunCall { f = f'; args = args'; dst }
-    | AddrOf { src; dst } ->
-        note_def dst;
-        AddrOf { src; dst }
-    | Load { src; dst } ->
-        let src' = lookup src in
-        note_def dst;
-        Load { src = src'; dst }
-    | Store { src; dst } ->
-        let src' = lookup src in
-        let dst' = lookup dst in
-        (* a store through a pointer may alias any address-taken variable *)
-        clear ();
-        Store { src = src'; dst = dst' }
-    | AddPtr { ptr; index; scale; dst } ->
-        let ptr' = lookup ptr in
-        let index' = lookup index in
-        note_def dst;
-        AddPtr { ptr = ptr'; index = index'; scale; dst }
-    | Return v -> Return (Option.map lookup v)
-    | JumpIfZero (v, l) ->
-        let v' = lookup v in
-        clear ();
-        JumpIfZero (v', l)
-    | JumpIfNotZero (v, l) ->
-        let v' = lookup v in
-        clear ();
-        JumpIfNotZero (v', l)
-    | Jump l ->
-        clear ();
-        Jump l
-    | Label l ->
-        clear ();
-        Label l
-  in
-  List.map rewrite body
+  Array.map
+    (fun instr ->
+      match instr with
+      | Jump l -> Jump (resolve l)
+      | JumpIfZero (v, l) -> JumpIfZero (v, resolve l)
+      | JumpIfNotZero (v, l) -> JumpIfNotZero (v, resolve l)
+      | i -> i)
+    arr
+  |> Array.to_list
 
 (* ---- Unreachable code elimination ---- *)
 
@@ -315,7 +610,9 @@ let optimize_body body =
     let body' =
       body
       |> fold_constants
+      |> simplify_algebra
       |> propagate_copies
+      |> thread_jumps
       |> eliminate_unreachable
       |> eliminate_dead_stores
     in

@@ -1168,6 +1168,50 @@ skip:
     nl();
     return 0;
 |} );
+    ( "strength_reduce",
+      wide_prog
+        {|
+    int iv[] = {-2147483647 - 1, -2147483647, -1025, -1024, -1023, -7, -1,
+                0, 1, 7, 1023, 1024, 1025, 2147483647};
+    unsigned uv[] = {0u, 1u, 7u, 1023u, 1024u, 1025u, 2147483648u, 4294967295u};
+    long lv[] = {-9223372036854775807L - 1L, -9223372036854775807L, -1025L,
+                 -1024L, -1L, 0L, 1L, 1025L, 9223372036854775807L};
+    unsigned long ulv[] = {0UL, 1UL, 1025UL, 9223372036854775808UL,
+                           18446744073709551615UL};
+    long acc = 0;
+    for (int i = 0; i < 14; i++) {
+        int x = iv[i];
+        acc += x / 2 + x % 2 + x / 4 + x % 4 + x / 1024 + x % 1024;
+        acc += (x / 4) * 4 + (x / 2) * (-1) + x * 0 + x * 1;
+        acc += (x == x) + (x != x) + (x < x) + (x <= x) + (x > x) + (x >= x);
+        acc += (5 < x) + (5 >= x) + (-3 == x);
+    }
+    for (int i = 0; i < 8; i++) {
+        unsigned x = uv[i];
+        acc += x / 2u + x % 2u + x / 4u + x % 4u + x / 2147483648u + x % 2147483648u;
+    }
+    for (int i = 0; i < 9; i++) {
+        long x = lv[i];
+        acc += x / 2L + x % 2L + x / 1024L + x % 1024L + (x / 8L) * 8L + (x / 2L) * (-1L);
+    }
+    for (int i = 0; i < 5; i++) {
+        unsigned long x = ulv[i];
+        acc += x / 2UL + x % 2UL + x / 9223372036854775808UL + x % 9223372036854775808UL;
+    }
+    short sh = -30000;
+    acc += sh / 8 + sh % 8;
+    char c = -100;
+    acc += c / 4 + c % 4;
+    int loc = 3;
+    int *p = &loc;
+    int before = loc;
+    *p = 9;
+    int after = loc;
+    acc += before * 100 + after;
+    print_long(acc);
+    nl();
+    return 0;
+|} );
   ]
 
 (* Helper declarations/definitions injected for specific programs. *)
