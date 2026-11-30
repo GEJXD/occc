@@ -1588,7 +1588,17 @@ let test_const_eval _ =
     let src = "int f(void){ return " ^ s ^ "; }" in
     match Parser.parser ctx (Lexer.lexer src) with
     | Ast.Program
-        [ Ast.FunDecl { body = Some (Ast.Block [ Ast.S (Ast.Return (Some e)) ]); _ } ]
+        [
+          {
+            it =
+              Ast.FunDecl
+                {
+                  body = Some (Ast.Block [ Ast.S { it = Ast.Return (Some e); _ } ]);
+                  _;
+                };
+            _;
+          };
+        ]
       ->
         Const_eval.eval ctx.types e
     | _ -> failwith "bad test expr"

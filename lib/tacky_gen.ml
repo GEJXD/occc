@@ -78,21 +78,22 @@ let emit_conversion (ctx : Context.t) src dst_t =
    address expression happen exactly once. *)
 type place = Direct of string | Indirect of T.tacky_val
 
-let rec emit_place (ctx : Context.t) = function
+let rec emit_place (ctx : Context.t) (e : Ast.exp) =
+  match e.it with
   | Ast.Var v -> ([], Direct v)
   | Ast.Deref p ->
       let instrs, pv = emit_tacky_for_exp ctx p in
       (instrs, Indirect pv)
-  | Ast.Dot (e, member) ->
-      let instrs, place = emit_base_place ctx e in
-      let et = Typecheck.get_type ctx e in
+  | Ast.Dot (base, member) ->
+      let instrs, place = emit_base_place ctx base in
+      let et = Typecheck.get_type ctx base in
       let tag =
         match et with
         | Types.Structure tag -> tag
         | _ -> failwith "Internal error: member access on non-struct"
       in
       let m =
-        match Typecheck.struct_member ctx tag member with
+        match Typecheck.struct_member ctx ~loc:e.loc tag member with
         | Some m -> m
         | None -> failwith "Internal error: unknown struct member"
       in
@@ -116,8 +117,8 @@ let rec emit_place (ctx : Context.t) = function
             Indirect addr ))
   | _ -> failwith "Internal Error: bad lvalue"
 
-and emit_base_place (ctx : Context.t) e =
-  match e with
+and emit_base_place (ctx : Context.t) (e : Ast.exp) =
+  match e.it with
   | Ast.Var _ | Ast.Deref _ | Ast.Dot _ -> emit_place ctx e
   | _ ->
       (* rvalue aggregate (e.g. a struct-returning call): materialize it *)
@@ -209,7 +210,8 @@ and offset_subplace (ctx : Context.t) place place_t offset sub_t =
     Indirect dst )
 
 (* return a T.instruction list * T.Var, means (instr_lst, result) *)
-and emit_tacky_for_exp (ctx : Context.t) = function
+and emit_tacky_for_exp (ctx : Context.t) (e : Ast.exp) =
+  match e.it with
   | Ast.Constant (v, t) -> ([], T.Constant (v, t))
   | Ast.Cast (t, e) ->
       (match Typecheck.get_type ctx e with
@@ -226,22 +228,22 @@ and emit_tacky_for_exp (ctx : Context.t) = function
               (instrs @ [ T.Copy { src = pv; dst } ], dst))
       | Types.FunType _ when t = Types.Pointer (Typecheck.get_type ctx e) ->
           (* function-to-pointer decay: the function's address *)
-          emit_tacky_for_exp ctx (Ast.AddrOf e)
+          emit_tacky_for_exp ctx { it = Ast.AddrOf e; loc = e.loc }
       | _ ->
           let instrs, v = emit_tacky_for_exp ctx e in
           let conv_instrs, v' = emit_conversion ctx v t in
           (instrs @ conv_instrs, v'))
   | Ast.Var v -> ([], T.Var v)
-  | Ast.AddrOf (Ast.Var v) ->
+  | Ast.AddrOf { it = Ast.Var v; _ } ->
       let vt = val_type ctx (T.Var v) in
       if not (Types.is_funtype vt) then Symbols.mark_address_taken ctx.symbols v;
       let dst = make_temp ctx (Types.Pointer vt) in
       ([ T.AddrOf { src = v; dst } ], dst)
-  | Ast.AddrOf (Ast.Deref p) ->
+  | Ast.AddrOf { it = Ast.Deref p; _ } ->
       (* &*p is just p *)
       emit_tacky_for_exp ctx p
-  | Ast.AddrOf (Ast.Dot (e, member)) ->
-      let instrs, place = emit_place ctx (Ast.Dot (e, member)) in
+  | Ast.AddrOf { it = Ast.Dot (e, member); loc } ->
+      let instrs, place = emit_place ctx { it = Ast.Dot (e, member); loc } in
       (match place with
       | Indirect pv -> (instrs, pv)
       | Direct _ -> failwith "Internal error: member address not indirect")
@@ -256,9 +258,10 @@ and emit_tacky_for_exp (ctx : Context.t) = function
       else
         let read_instrs, v = read_place ctx (Indirect pv) t in
         (instrs @ read_instrs, v)
-  | Ast.Dot (e, member) ->
-      let instrs, place = emit_place ctx (Ast.Dot (e, member)) in
-      let t = Typecheck.get_type ctx (Ast.Dot (e, member)) in
+  | Ast.Dot (base, member) ->
+      let dot : Ast.exp = { it = Ast.Dot (base, member); loc = e.loc } in
+      let instrs, place = emit_place ctx dot in
+      let t = Typecheck.get_type ctx dot in
       let read_instrs, v = read_place ctx place t in
       (instrs @ read_instrs, v)
   | Ast.StringLiteral _ ->
@@ -278,10 +281,10 @@ and emit_tacky_for_exp (ctx : Context.t) = function
       emit_compound_assignment_expression ctx op lhs rhs
   | Ast.PreIncr lv ->
       emit_compound_assignment_expression ctx Ast.AddAssign lv
-        (Ast.Constant (1L, Types.Int))
+        { it = Ast.Constant (1L, Types.Int); loc = lv.loc }
   | Ast.PreDecr lv ->
       emit_compound_assignment_expression ctx Ast.SubtractAssign lv
-        (Ast.Constant (1L, Types.Int))
+        { it = Ast.Constant (1L, Types.Int); loc = lv.loc }
   | Ast.PostIncr lv -> emit_post_incr_decr ctx Ast.AddAssign lv
   | Ast.PostDecr lv -> emit_post_incr_decr ctx Ast.SubtractAssign lv
   | Ast.Conditional { condition; then_result; else_result } ->
@@ -509,7 +512,8 @@ and emit_fun_call (ctx : Context.t) f args =
 
 (* return a instructions list. for now statement only have Return
    instruction. *)
-let rec emit_tacky_for_statement (ctx : Context.t) = function
+let rec emit_tacky_for_statement (ctx : Context.t) (s : Ast.statement) =
+  match s.it with
   | Ast.Return None -> [ T.Return None ]
   | Ast.Return (Some exp) ->
       let eval_exp, result = emit_tacky_for_exp ctx exp in
@@ -543,7 +547,8 @@ and emit_tacky_for_block_item (ctx : Context.t) = function
   | Ast.S s -> emit_tacky_for_statement ctx s
   | Ast.D d -> emit_local_declaration ctx d
 
-and emit_local_declaration (ctx : Context.t) = function
+and emit_local_declaration (ctx : Context.t) (d : Ast.declaration) =
+  match d.it with
   | Ast.VarDecl { storage_class = Some _; _ } -> []
   | Ast.VarDecl s -> emit_var_declaration ctx s
   (* there are only can have function declarations in block. *)
@@ -678,7 +683,8 @@ and emit_tacky_for_switch (ctx : Context.t) condition body id cases default =
   @ emit_tacky_for_statement ctx body
   @ [ T.Label end_label ]
 
-let emit_fun_declaration (ctx : Context.t) = function
+let emit_fun_declaration (ctx : Context.t) (d : Ast.declaration) =
+  match d.it with
   | Ast.FunDecl { name; params; body = Some (Block block_items); _ } ->
       let global = Symbols.is_global ctx.symbols name in
       let ret_type =
