@@ -11,50 +11,6 @@ let current_platform =
   if String.starts_with ~prefix:"linux" uname_output then Settings.Linux
   else Settings.OS_X
 
-let replace_extension filename new_extension =
-  Filename.chop_extension filename ^ new_extension
-
-let safe_remove f = try Sys.remove f with Sys_error _ -> ()
-
-let run_command cmd args =
-  if Sys.command (Filename.quote_command cmd args) <> 0 then
-    failwith ("Command failed: " ^ cmd)
-
-(* Preprocess with gcc -E, keeping line markers so the lexer can report
-   diagnostics against the original source file. *)
-let preprocess src =
-  let ext = Filename.extension src in
-  if ext <> ".c" && ext <> ".h" then
-    failwith "Expected C source file with .c or .h";
-  let output = replace_extension src ".i" in
-  run_command "gcc" [ "-E"; src; "-o"; output ];
-  output
-
-let with_preprocessed src f =
-  let p = preprocess src in
-  Fun.protect ~finally:(fun () -> safe_remove p) (fun () -> f p)
-
-(* Compile one source file to assembly; returns the .s path. *)
-let compile_file_to_asm ?dst src =
-  with_preprocessed src (fun p ->
-      Compile.compile Settings.Assembly p;
-      let produced = replace_extension p ".s" in
-      match dst with
-      | Some d when d <> produced ->
-          Sys.rename produced d;
-          d
-      | _ -> produced)
-
-(* Compile one source file to an object file; returns the .o path. *)
-let compile_file_to_obj ?dst src =
-  let asm = compile_file_to_asm src in
-  let target =
-    match dst with Some d -> d | None -> replace_extension src ".o"
-  in
-  run_command "gcc" [ "-c"; asm; "-o"; target ];
-  if not !Settings.debug then safe_remove asm;
-  target
-
 let error msg =
   prerr_endline ("occc: error: " ^ msg);
   exit 1
@@ -64,36 +20,7 @@ let do_compile target debug opt_level no_regalloc stage output files =
   Settings.debug := debug;
   Settings.opt_level := opt_level;
   Settings.regalloc := not no_regalloc;
-  if files = [] then failwith "no input files";
-  let single = List.length files = 1 in
-  match stage with
-  | Settings.Executable ->
-      let objs = List.map (fun src -> compile_file_to_obj src) files in
-      let exe = match output with Some o -> o | None -> "a.out" in
-      run_command "gcc" (objs @ [ "-o"; exe ]);
-      if not debug then List.iter safe_remove objs
-  | Settings.Obj ->
-      List.iter
-        (fun src ->
-          let dst =
-            match output with Some o when single -> o | _ -> replace_extension src ".o"
-          in
-          ignore (compile_file_to_obj ~dst src))
-        files
-  | Settings.Assembly ->
-      List.iter
-        (fun src ->
-          let dst =
-            match output with Some o when single -> o | _ -> replace_extension src ".s"
-          in
-          ignore (compile_file_to_asm ~dst src))
-        files
-  | _ ->
-      (* lex / parse / validate / tacky / codegen: run the pipeline for its
-         dumps and side effects only *)
-      List.iter
-        (fun src -> with_preprocessed src (fun p -> Compile.compile stage p))
-        files
+  Driver.compile_files stage output files
 
 let driver target debug opt_level no_regalloc stage output files =
   try do_compile target debug opt_level no_regalloc stage output files with

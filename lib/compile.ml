@@ -13,20 +13,20 @@ let run_validate ast =
   let typed = Typecheck.typecheck resolved in
   Label_loops.label_loops typed
 
-let run_tacky src_file ast =
+let run_tacky base ast =
   let tacky = Tacky_gen.tacky_gen ast in
-  Tacky_print.debug_print_tacky src_file tacky;
+  Tacky_print.debug_print_tacky base tacky;
   tacky
 
-let run_codegen src_file tacky =
+let run_codegen base tacky =
   let tacky =
     if !Settings.opt_level >= 1 then Tacky_opt.optimize_program tacky else tacky
   in
   let asm = Codegen.codegen tacky in
   if !Settings.debug then
-    Emit.emit (Filename.chop_extension src_file ^ ".prealloc.debug.s") asm;
+    Emit.emit (Filename.chop_extension base ^ ".prealloc.debug.s") asm;
   let asm =
-    if !Settings.regalloc then Regalloc.allocate_program ~dump_prefix:src_file asm
+    if !Settings.regalloc then Regalloc.allocate_program ~dump_prefix:base asm
     else asm
   in
   let asm = Replace_pseudos.replace_pseudos asm in
@@ -34,11 +34,11 @@ let run_codegen src_file tacky =
   let asm = Peephole.optimize_program asm in
   let asm = Instruction_fixup.layout_frame_program asm in
   if !Settings.debug then
-    Emit.emit (Filename.chop_extension src_file ^ ".postalloc.debug.s") asm;
+    Emit.emit (Filename.chop_extension base ^ ".postalloc.debug.s") asm;
   asm
 
-let emit_assembly src_file asm =
-  let asm_filename = Filename.chop_extension src_file ^ ".s" in
+let emit_assembly base asm =
+  let asm_filename = Filename.chop_extension base ^ ".s" in
   Emit.emit asm_filename asm
 
 (* 管道状态：表示当前执行到哪一阶段及其结果 *)
@@ -65,31 +65,32 @@ let required_rank = function
   | Settings.Codegen | Settings.Assembly | Settings.Obj | Settings.Executable ->
       4
 
-let advance src_file = function
+let advance base = function
   | After_lex tokens -> After_parse (run_parse tokens)
   | After_parse ast -> After_validate (run_validate ast)
-  | After_validate ast -> After_tacky (run_tacky src_file ast)
-  | After_tacky tacky -> After_codegen (run_codegen src_file tacky)
+  | After_validate ast -> After_tacky (run_tacky base ast)
+  | After_tacky tacky -> After_codegen (run_codegen base tacky)
   | After_codegen _ -> assert false
 
-let rec run_until target src_file state =
+let rec run_until target base state =
   if state_rank state >= required_rank target then state
-  else run_until target src_file (advance src_file state)
+  else run_until target base (advance base state)
 
-let compile stage src_file =
+let compile ?base stage src_file =
+  let base = Option.value base ~default:src_file in
   (* each source file is its own translation unit *)
   Symbols.reset ();
   Unique_ids.reset ();
   Types.reset_structs ();
   Typecheck.reset ();
   let state =
-    run_until stage src_file
-      (After_lex (run_lex src_file (read_source src_file)))
+    run_until stage base
+      (After_lex (run_lex base (read_source src_file)))
   in
   match (state, stage) with
   | After_codegen asm, (Settings.Assembly | Settings.Obj | Settings.Executable)
     ->
-      emit_assembly src_file asm
+      emit_assembly base asm
   | After_lex tokens, Settings.Lex ->
       List.iter
         (fun { Tokens.token; pos } ->

@@ -16,6 +16,7 @@
   lexer
   settings
   compile
+  driver
   const_eval
   ast
   ast_print
@@ -39,6 +40,7 @@
   types
   symbols
   rounding)
+ (libraries unix)
  (preprocess
   (pps ppx_deriving.show))
 )

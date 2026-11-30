@@ -1851,6 +1851,61 @@ let test_type_errors _ =
   assert_bool "recursive struct by value" (
     parse_err "struct S { struct S x; }; int main(void){ return 0; }")
 
+(* ---------- driver: intermediate files must not clobber user files ---------- *)
+
+let write_file path content =
+  Out_channel.with_open_text path (fun oc -> output_string oc content)
+
+let read_file path = In_channel.with_open_text path In_channel.input_all
+
+let test_driver _ =
+  Settings.platform := Settings.Linux;
+  Settings.debug := false;
+  Settings.opt_level := 0;
+  Settings.regalloc := true;
+  let source = "int main(void){ return 0; }\n" in
+  (* Executable: sibling .i/.s/.o sentinels survive; no stray intermediates. *)
+  with_temp_dir (fun dir ->
+      let src = Filename.concat dir "foo.c" in
+      write_file src source;
+      write_file (Filename.concat dir "foo.i") "USER-I\n";
+      write_file (Filename.concat dir "foo.s") "USER-S\n";
+      write_file (Filename.concat dir "foo.o") "USER-O\n";
+      let exe = Filename.concat dir "prog" in
+      Driver.compile_files Settings.Executable (Some exe) [ src ];
+      assert_equal ~msg:"foo.i preserved" "USER-I\n"
+        (read_file (Filename.concat dir "foo.i"));
+      assert_equal ~msg:"foo.s preserved" "USER-S\n"
+        (read_file (Filename.concat dir "foo.s"));
+      assert_equal ~msg:"foo.o preserved" "USER-O\n"
+        (read_file (Filename.concat dir "foo.o"));
+      assert_bool "executable produced" (Sys.file_exists exe);
+      let _, code = run_capture exe [] in
+      assert_equal ~msg:"executable runs" 0 code;
+      let entries = Sys.readdir dir in
+      assert_bool "no stray .i next to source"
+        (not
+           (Array.exists
+              (fun n -> n <> "foo.i" && Filename.check_suffix n ".i")
+              entries)));
+  (* -S with explicit -o writes there and leaves a sibling foo.s alone. *)
+  with_temp_dir (fun dir ->
+      let src = Filename.concat dir "foo.c" in
+      write_file src source;
+      write_file (Filename.concat dir "foo.s") "USER-S\n";
+      let dst = Filename.concat dir "out.s" in
+      Driver.compile_files Settings.Assembly (Some dst) [ src ];
+      assert_bool "out.s produced" (Sys.file_exists dst);
+      assert_equal ~msg:"sibling foo.s preserved" "USER-S\n"
+        (read_file (Filename.concat dir "foo.s")));
+  (* -c produces the object at the default location. *)
+  with_temp_dir (fun dir ->
+      let src = Filename.concat dir "foo.c" in
+      write_file src source;
+      Driver.compile_files Settings.Obj None [ src ];
+      assert_bool "foo.o produced"
+        (Sys.file_exists (Filename.concat dir "foo.o")))
+
 (* ---------- suite ---------- *)
 
 let () =
@@ -1866,4 +1921,5 @@ let () =
            "semantic_errors" >:: test_semantic_errors;
            "lexer_types" >:: test_lexer_types;
            "type_errors" >:: test_type_errors;
+           "driver" >:: test_driver;
          ])
