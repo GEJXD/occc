@@ -26,15 +26,31 @@ let check_scalar_operand t =
   | _ -> ()
 
 let struct_member tag member =
-  let def = Hashtbl.find Types.struct_table tag in
-  List.find_opt
-    (fun m -> m.Types.member_name = member)
-    def.Types.members
+  match Types.get_struct_opt tag with
+  | None ->
+      failwith
+        ("Member access on incomplete struct type '" ^ Types.tag_display tag ^ "'")
+  | Some def ->
+      List.find_opt
+        (fun m -> m.Types.member_name = member)
+        def.Types.members
 
-let rec is_incomplete = function
-  | Types.Array (_, -1) -> true
-  | Types.Array (elem, _) -> is_incomplete elem
+let is_incomplete t = not (Types.is_complete t)
+
+(* C allows an incomplete array type in one declaration to be completed by a
+   later declaration of the same object (and vice versa). *)
+let compatible_types t1 t2 =
+  t1 = t2
+  ||
+  match (t1, t2) with
+  | Types.Array (e1, n1), Types.Array (e2, n2) ->
+      e1 = e2 && (n1 = -1 || n2 = -1)
   | _ -> false
+
+let completed_type prev cur =
+  match (prev, cur) with
+  | Types.Array (_, -1), Types.Array (_, n) when n >= 0 -> cur
+  | _ -> prev
 
 (* Type of an expression, computed from its structure (including integer
    promotions). Independent of the Cast nodes inserted below, so it works
@@ -51,7 +67,10 @@ let rec get_type = function
   | Constant (_, t) -> t
   | Cast (t, _) -> t
   | StringLiteral s -> Types.Array (Types.Char, String.length s + 1)
-  | Var v -> (Symbols.get v).t
+  | Var v -> (
+      match Symbols.get_opt v with
+      | Some entry -> entry.t
+      | None -> failwith ("Internal error: missing symbol '" ^ v ^ "'"))
   | AddrOf e -> Types.Pointer (get_type e)
   | Deref e -> (
       match get_type e with
@@ -133,6 +152,8 @@ let promote_exp e = convert_to e (Types.promote (get_type e))
 (* Return statements convert to the enclosing function's return type. *)
 let current_ret_type = ref Types.Int
 
+let reset () = current_ret_type := Types.Int
+
 let rec typecheck_exp = function
   | Constant _ as c -> c
   | Cast (t, e) ->
@@ -181,20 +202,28 @@ let rec typecheck_exp = function
       | _ -> failwith "Member access on a non-struct value")
   | SizeOfType Types.Void -> failwith "sizeof void"
   | SizeOfType t when Types.is_funtype t -> failwith "sizeof a function type"
-  | SizeOfType t -> Constant (Int64.of_int (Types.size t), Types.ULong)
+  | SizeOfType t ->
+      if not (Types.is_complete t) then
+        failwith ("sizeof incomplete type: " ^ Types.to_string t);
+      Constant (Int64.of_int (Types.size t), Types.ULong)
   | SizeOfExp e ->
       let e = typecheck_exp e in
       let t = get_type e in
       if t = Types.Void then failwith "sizeof void expression";
       if Types.is_funtype t then failwith "sizeof a function";
+      if not (Types.is_complete t) then
+        failwith ("sizeof incomplete expression type: " ^ Types.to_string t);
       Constant (Int64.of_int (Types.size t), Types.ULong)
   | FunCall { f; args } ->
       let f = typecheck_exp f in
-      let param_types =
+      let param_types, ret_type =
         match fun_type_of (get_type f) with
-        | Types.FunType { param_types; _ } -> param_types
+        | Types.FunType { param_types; ret_type } -> (param_types, ret_type)
         | _ -> failwith "Called object is not a function"
       in
+      if ret_type <> Types.Void && is_incomplete ret_type then
+        failwith
+          ("Function returns incomplete type: " ^ Types.to_string ret_type);
       if List.length args <> List.length param_types then
         failwith "Function called with wrong number of arguments";
       let args =
@@ -243,11 +272,15 @@ let rec typecheck_exp = function
             if Types.is_funtype p1 then
               failwith "Arithmetic on function pointers";
             if p1 = Types.Void then failwith "Pointer arithmetic on void*";
+            if not (Types.is_complete p1) then
+              failwith ("Pointer arithmetic on incomplete type " ^ Types.to_string p1);
             Binary (Subtract, e1, e2)
         | Types.Pointer p, _ ->
             if Types.is_funtype p then
               failwith "Arithmetic on function pointers";
             if p = Types.Void then failwith "Pointer arithmetic on void*";
+            if not (Types.is_complete p) then
+              failwith ("Pointer arithmetic on incomplete type " ^ Types.to_string p);
             check_integer_operand t2;
             Binary (op, e1, convert_to e2 Types.Long)
         | _, Types.Pointer p ->
@@ -256,6 +289,8 @@ let rec typecheck_exp = function
             if Types.is_funtype p then
               failwith "Arithmetic on function pointers";
             if p = Types.Void then failwith "Pointer arithmetic on void*";
+            if not (Types.is_complete p) then
+              failwith ("Pointer arithmetic on incomplete type " ^ Types.to_string p);
             check_integer_operand t1;
             Binary (Add, convert_to e1 Types.Long, e2)
         | _ ->
@@ -284,6 +319,10 @@ let rec typecheck_exp = function
               failwith "Arithmetic on function pointers";
             if pointee lt = Types.Void then
               failwith "Pointer arithmetic on void*";
+            if not (Types.is_complete (pointee lt)) then
+              failwith
+                ("Pointer arithmetic on incomplete type "
+                ^ Types.to_string (pointee lt));
             check_integer_operand (get_type rhs);
             CompoundAssign (op, lhs, convert_to rhs Types.Long)
         | _ -> failwith "Invalid compound assignment on pointer"
@@ -293,7 +332,7 @@ let rec typecheck_exp = function
            common type, convert the result back to the left operand's type *)
         CompoundAssign (op, lhs, rhs)
   | Conditional { condition; then_result; else_result } ->
-      let condition = typecheck_exp condition in
+      let condition = typecheck_cond condition in
       let then_result = decay (typecheck_exp then_result)
       and else_result = decay (typecheck_exp else_result) in
       let t1 = get_type then_result and t2 = get_type else_result in
@@ -330,13 +369,14 @@ and check_modifiable e =
   check_scalar_operand (get_type e);
   e
 
-let rec typecheck_block (Block blk) = Block (List.map typecheck_block_item blk)
+let rec typecheck_block ?switch_ct (Block blk) =
+  Block (List.map (typecheck_block_item ?switch_ct) blk)
 
-and typecheck_block_item = function
-  | S s -> S (typecheck_statement s)
+and typecheck_block_item ?switch_ct = function
+  | S s -> S (typecheck_statement ?switch_ct s)
   | D d -> D (typecheck_local_decl d)
 
-and typecheck_statement = function
+and typecheck_statement ?switch_ct = function
   | Return None ->
       if !current_ret_type <> Types.Void then
         failwith "return without a value in non-void function";
@@ -350,16 +390,25 @@ and typecheck_statement = function
       If
         {
           condition = typecheck_cond condition;
-          then_clause = typecheck_statement then_clause;
-          else_clause = Option.map typecheck_statement else_clause;
+          then_clause = typecheck_statement ?switch_ct then_clause;
+          else_clause =
+            Option.map (typecheck_statement ?switch_ct) else_clause;
         }
-  | Compound blk -> Compound (typecheck_block blk)
+  | Compound blk -> Compound (typecheck_block ?switch_ct blk)
   | While { condition; body; id } ->
       While
-        { condition = typecheck_cond condition; body = typecheck_statement body; id }
+        {
+          condition = typecheck_cond condition;
+          body = typecheck_statement ?switch_ct body;
+          id;
+        }
   | DoWhile { body; condition; id } ->
       DoWhile
-        { body = typecheck_statement body; condition = typecheck_cond condition; id }
+        {
+          body = typecheck_statement ?switch_ct body;
+          condition = typecheck_cond condition;
+          id;
+        }
   | For { init; condition; post; body; id } ->
       let init =
         match init with
@@ -374,34 +423,39 @@ and typecheck_statement = function
           init;
           condition = Option.map typecheck_cond condition;
           post = Option.map typecheck_exp post;
-          body = typecheck_statement body;
+          body = typecheck_statement ?switch_ct body;
           id;
         }
-  | Label (name, s) -> Label (name, typecheck_statement s)
+  | Label (name, s) -> Label (name, typecheck_statement ?switch_ct s)
   | Goto _ as s -> s
   | Switch sw ->
       let condition = typecheck_exp sw.condition in
-      (* the controlling expression is promoted; case labels convert to that
-         type, so check duplicates after conversion *)
       let ct = Types.promote (get_type condition) in
-      if is_pointer ct || ct = Types.Void then
+      if not (Types.is_integer ct) then
         failwith "Switch condition must have integer type";
-      let seen = Hashtbl.create 8 in
-      List.iter
-        (fun (v, _) ->
-          let v = Types.normalize ct v in
-          if Hashtbl.mem seen v then
-            failwith (Printf.sprintf "Duplicate case value %Ld" v);
-          Hashtbl.replace seen v ())
-        sw.cases;
       Switch
         {
           sw with
           condition = convert_to condition ct;
-          body = typecheck_statement sw.body;
+          body = typecheck_statement ~switch_ct:ct sw.body;
         }
-  | Case _ | Default _ ->
-      failwith "Internal error: case/default label outside switch"
+  | Case (label, s) -> (
+      match switch_ct with
+      | None -> failwith "Case label not within a switch statement"
+      | Some ct ->
+          let label = typecheck_exp label in
+          if not (Types.is_integer (get_type label)) then
+            failwith "Case label must have integer type";
+          (match Const_eval.eval label with
+          | Some (v, _) ->
+              Case
+                ( Constant (Types.normalize ct v, ct),
+                  typecheck_statement ~switch_ct:ct s )
+          | None -> failwith "Case label does not reduce to an integer constant"))
+  | Default s -> (
+      match switch_ct with
+      | None -> failwith "Default label not within a switch statement"
+      | Some ct -> Default (typecheck_statement ~switch_ct:ct s))
   | (Null | Break _ | Continue _) as s -> s
 
 and typecheck_local_decl = function
@@ -417,7 +471,13 @@ and typecheck_local_decl = function
    Aggregates with their own braces consume exactly that list; without braces
    they consume sub-objects from the enclosing (flat) stream — brace elision. *)
 and consume_init t stream =
-  if Types.is_aggregate t then
+  if Types.is_aggregate t then begin
+    (match t with
+    | Types.Structure _ when not (Types.is_complete t) ->
+        failwith ("Initializer for incomplete type: " ^ Types.to_string t)
+    | Types.Array (elem, _) when not (Types.is_complete elem) ->
+        failwith ("Array element type is incomplete: " ^ Types.to_string elem)
+    | _ -> ());
     match stream with
     | CompoundInit inits :: rest -> (CompoundInit (fill_aggregate t inits), rest)
     | SingleInit (StringLiteral s) :: rest
@@ -428,6 +488,7 @@ and consume_init t stream =
     | _ ->
         let filled, rest = consume_flat t stream in
         (CompoundInit filled, rest)
+  end
   else
     match stream with
     | SingleInit e :: rest ->
@@ -441,7 +502,9 @@ and consume_init t stream =
 and string_init t s =
   let len = String.length s + 1 in
   let n = match t with Types.Array (_, n) -> n | _ -> -1 in
-  if n >= 0 && n < len then
+  (* C permits a string literal to initialize an exactly-sized array without
+     storing the terminating NUL. *)
+  if n >= 0 && n < String.length s then
     failwith "String literal too long for char array";
   let bytes = List.init (String.length s) (fun i -> Char.code s.[i]) @ [ 0 ] in
   let inits =
@@ -450,7 +513,8 @@ and string_init t s =
       bytes
   in
   let inits =
-    if n > len then
+    if n >= 0 && n < len then List.filteri (fun i _ -> i < n) inits
+    else if n > len then
       inits @ List.init (n - len) (fun _ -> SingleInit (Constant (0L, Types.Char)))
     else inits
   in
@@ -471,7 +535,7 @@ and fill_aggregate t inits =
       in
       go 0 inits []
   | Types.Structure tag ->
-      let members = (Hashtbl.find Types.struct_table tag).Types.members in
+      let members = (Types.get_struct tag).Types.members in
       let rec go ms stream acc =
         match ms with
         | [] ->
@@ -498,7 +562,7 @@ and consume_flat t stream =
       in
       go 0 stream []
   | Types.Structure tag ->
-      let members = (Hashtbl.find Types.struct_table tag).Types.members in
+      let members = (Types.get_struct tag).Types.members in
       let rec go ms stream acc =
         match ms with
         | [] -> (List.rev acc, stream)
@@ -529,7 +593,7 @@ and static_layout t typed =
       let elem = match t with Types.Array (e, _) -> e | _ -> assert false in
       List.concat_map (static_layout elem) inits
   | Types.Structure tag, CompoundInit inits ->
-      let def = Hashtbl.find Types.struct_table tag in
+      let def = Types.get_struct tag in
       let rec go offset ms inits =
         match (ms, inits) with
         | [], [] ->
@@ -595,53 +659,71 @@ and typecheck_local_var_decl ({ name; t; init; storage_class } as vd) =
       if Option.is_some init then
         failwith "initializer on local extern declaration";
       (match Symbols.get_opt name with
-      | Some { t = prev_t; _ } -> (
+      | Some { t = prev_t; attrs } -> (
           match prev_t with
           | FunType _ -> failwith "Function redeclared as variable"
           | _ ->
-              if prev_t <> t then
-                failwith ("Conflicting types for variable " ^ name))
+              if not (compatible_types prev_t t) then
+                failwith ("Conflicting types for variable " ^ name);
+              (match attrs with
+              | StaticAttr { init; global } ->
+                  Symbols.add_static_var name ~t:(completed_type prev_t t)
+                    ~init ~global
+              | _ -> ()))
       | None ->
           Symbols.add_static_var name ~t ~init:NoInitializer ~global:true);
       vd
-  | Some Static ->
-      let t, vinit =
-        match init with
-        | None ->
-            if is_incomplete t then
-              failwith "Incomplete array type without initializer";
+  | Some Static -> (
+      match init with
+      | None ->
+          if is_incomplete t then
+            failwith ("Incomplete type for static variable " ^ name);
+          let vinit =
             if Types.is_aggregate t then
-              (t, Symbols.AggregateInit [ Types.InitZero (Types.size t) ])
-            else (t, Symbols.Initial 0L)
-        | Some init ->
-            let typed, t = typecheck_initializer t init in
+              Symbols.AggregateInit [ Types.InitZero (Types.size t) ]
+            else Symbols.Initial 0L
+          in
+          Symbols.add_static_var name ~t ~init:vinit ~global:false;
+          { vd with t }
+      | Some init ->
+          (* Make the object visible to its own initializer, then replace the
+             provisional entry with the final inferred type/initializer. *)
+          Symbols.add_static_var name ~t ~init:NoInitializer ~global:false;
+          let typed, t = typecheck_initializer t init in
+          if is_incomplete t then
+            failwith ("Incomplete type for static variable " ^ name);
+          let vinit =
             if Types.is_aggregate t then
-              (t, Symbols.AggregateInit (static_layout t typed))
-            else (t, scalar_static_init t typed)
-      in
-      Symbols.add_static_var name ~t ~init:vinit ~global:false;
-      { vd with t }
+              Symbols.AggregateInit (static_layout t typed)
+            else scalar_static_init t typed
+          in
+          Symbols.add_static_var name ~t ~init:vinit ~global:false;
+          { vd with t })
   | Some Typedef ->
       failwith "Internal error: typedef declaration reached variable typecheck"
-  | None ->
-      let t, typed_init =
-        match init with
-        | None ->
-            if is_incomplete t then
-              failwith "Incomplete array type without initializer";
-            (t, None)
-        | Some init ->
-            let typed, t = typecheck_initializer t init in
-            (t, Some typed)
-      in
-      Symbols.add_automatic_var name ~t;
-      { vd with t; init = typed_init }
+  | None -> (
+      match init with
+      | None ->
+          if is_incomplete t then
+            failwith ("Incomplete type for variable " ^ name);
+          Symbols.add_automatic_var name ~t;
+          { vd with t; init = None }
+      | Some init ->
+          Symbols.add_automatic_var name ~t;
+          let typed, t = typecheck_initializer t init in
+          if is_incomplete t then
+            failwith ("Incomplete type for variable " ^ name);
+          Symbols.add_automatic_var name ~t;
+          { vd with t; init = Some typed })
 
 and typecheck_fn_decl ({ name; ret_type; params; body; storage_class } as fd) =
   (* parameters were already adjusted to pointers by the parser *)
   let fun_type =
     Types.FunType { param_types = List.map snd params; ret_type }
   in
+  if ret_type <> Types.Void && is_incomplete ret_type then
+    failwith
+      ("Function returns incomplete type: " ^ Types.to_string ret_type);
   let has_body = Option.is_some body in
   let global = storage_class <> Some Static in
   let check_against_previous Symbols.{ t = prev_t; attrs } =
@@ -669,43 +751,56 @@ and typecheck_fn_decl ({ name; ret_type; params; body; storage_class } as fd) =
   List.iter
     (fun (_, t) ->
       if t = Types.Void then failwith "Parameter of type void";
-      if Types.is_structure t && not (Hashtbl.mem Types.struct_table (tag_of t)) then
-        failwith "Parameter of incomplete struct type";
-      if is_incomplete t then failwith "Parameter of incomplete type")
+      if is_incomplete t then
+        failwith ("Parameter has incomplete type: " ^ Types.to_string t))
     params;
   if has_body then
     List.iter (fun (p, t) -> Symbols.add_automatic_var p ~t) params;
   let prev_ret = !current_ret_type in
   current_ret_type := ret_type;
-  let body = Option.map typecheck_block body in
-  current_ret_type := prev_ret;
+  let body =
+    Fun.protect
+      ~finally:(fun () -> current_ret_type := prev_ret)
+      (fun () -> Option.map typecheck_block body)
+  in
   { fd with params; body }
 
-and tag_of = function
-  | Types.Structure tag -> tag
-  | _ -> failwith "Internal error: not a struct"
-
 let typecheck_file_scope_var_decl ({ name; t; init; storage_class } as vd) =
+  let current_global = storage_class <> Some Static in
+  let old_entry = Symbols.get_opt name in
+  let typed_init_for t init =
+    let typed, t = typecheck_initializer t init in
+    if is_incomplete t then
+      failwith ("Incomplete type for variable " ^ name);
+    if Types.is_aggregate t then
+      (t, Symbols.AggregateInit (static_layout t typed))
+    else (t, scalar_static_init t typed)
+  in
   let t, current_init =
     match init with
     | None ->
-        if is_incomplete t then
-          failwith "Incomplete array type without initializer";
+        if storage_class <> Some Extern && is_incomplete t then
+          failwith ("Incomplete type for variable " ^ name);
         ( t,
           if storage_class = Some Extern then Symbols.NoInitializer
           else Symbols.Tentative )
     | Some init ->
-        let typed, t = typecheck_initializer t init in
-        if Types.is_aggregate t then
-          (t, Symbols.AggregateInit (static_layout t typed))
-        else (t, scalar_static_init t typed)
+        (* The declared identifier is in scope in its own initializer. If this
+           is the first declaration, install a provisional entry so that
+           [sizeof x] / [&x] can find it. *)
+        (match old_entry with
+        | None ->
+            Symbols.add_static_var name ~t ~init:NoInitializer
+              ~global:current_global
+        | Some _ -> ());
+        typed_init_for t init
   in
-  let current_global = storage_class <> Some Static in
   let check_against_previous Symbols.{ t = prev_t; attrs } =
     (match prev_t with
     | FunType _ -> failwith "Function redeclared as variable"
     | _ ->
-        if prev_t <> t then failwith ("Conflicting types for variable " ^ name));
+        if not (compatible_types prev_t t) then
+          failwith ("Conflicting types for variable " ^ name));
     match attrs with
     | StaticAttr { global = prev_global; init = prev_init } ->
         let global =
@@ -721,16 +816,16 @@ let typecheck_file_scope_var_decl ({ name; t; init; storage_class } as vd) =
           | Tentative, (Tentative | NoInitializer) -> Tentative
           | _, (Initial _ | AggregateInit _) | NoInitializer, _ -> current_init
         in
-        (global, init)
+        (global, init, completed_type prev_t t)
     | _ ->
         failwith
           "Internal error, file-scope variable previously declared as local \
            variable or function" [@coverage off]
   in
-  let global, init =
-    match Symbols.get_opt name with
+  let global, init, t =
+    match old_entry with
     | Some old_d -> check_against_previous old_d
-    | None -> (current_global, current_init)
+    | None -> (current_global, current_init, t)
   in
   Symbols.add_static_var name ~t ~global ~init;
   { vd with t }

@@ -1584,16 +1584,21 @@ let test_unreachable _ =
     [ Copy { src = Constant (3L, Types.Int); dst = Var "live" }; Return (Some (Var "live")) ]
     (Tacky_opt.eliminate_unreachable body)
 
-let test_semantic_errors _ =
-  let validate src =
-    Symbols.reset ();
-    Unique_ids.reset ();
-    Types.reset_structs ();
-    let ast = Parser.parser (Lexer.lexer src) in
-    let resolved = Resolve.resolve ast in
-    let labeled = Label_loops.label_loops resolved in
-    ignore (Typecheck.typecheck labeled)
+let validate_unit src =
+  Symbols.reset ();
+  Unique_ids.reset ();
+  Types.reset_structs ();
+  Typecheck.reset ();
+  let ast = Parser.parser (Lexer.lexer src) in
+  let resolved = Resolve.resolve ast in
+  let typed =
+    try Typecheck.typecheck resolved
+    with Types.Incomplete_type msg -> failwith msg
   in
+  ignore (Label_loops.label_loops typed)
+
+let test_semantic_errors _ =
+  let validate = validate_unit in
   assert_bool "undefined label" (
     try validate "int main(void){ goto nope; return 0; }"; false
     with Failure _ -> true);
@@ -1611,15 +1616,7 @@ let test_semantic_errors _ =
     with Failure _ -> true)
 
 let test_type_errors _ =
-  let validate src =
-    Symbols.reset ();
-    Unique_ids.reset ();
-    Types.reset_structs ();
-    let ast = Parser.parser (Lexer.lexer src) in
-    let resolved = Resolve.resolve ast in
-    let labeled = Label_loops.label_loops resolved in
-    ignore (Typecheck.typecheck labeled)
-  in
+  let validate = validate_unit in
   assert_bool "conflicting variable types" (
     try validate "int x; long x; int main(void){ return 0; }"; false
     with Failure _ -> true);
