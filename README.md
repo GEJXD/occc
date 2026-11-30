@@ -130,6 +130,14 @@ With `-O1`, a TACKY-level optimization pipeline runs to a fixed point:
   comparison fused into the inverted comparison
 - Copy and constant propagation across basic blocks (forward must-analysis;
   entries aliasable through pointers or calls are purged)
+- Common subexpression elimination, redundant load elimination and
+  store-to-load forwarding (forward must-analysis; stores and calls
+  invalidate loads and aliasable expressions)
+- Function inlining: small scalar direct calls are expanded in place (bounded
+  recursive depth and a global growth budget); aggregates stay out-of-line
+  because the ABI already passes them in registers
+- Loop rotation: a top-tested loop guarded by a single comparison becomes
+  bottom-tested, removing the unconditional back-jump
 - Jump threading through empty labels
 - Unreachable code elimination
 - Dead store elimination (backward liveness; stores to static or
@@ -137,15 +145,16 @@ With `-O1`, a TACKY-level optimization pipeline runs to a fixed point:
 
 At `-O1` the backend also lowers division and remainder by integer constants
 to magic-number multiply sequences (high-half `imul`/`mul`, shifts and
-add-back) instead of `idiv`, and pointer arithmetic with scale 1/2/4/8 to a
-single scaled `lea`.
+add-back) instead of `idiv`, materializing each magic constant once per
+function; pointer arithmetic with scale 1/2/4/8 becomes a single scaled
+`lea`, and long multiply by 3/5/9 a one-cycle `lea` instead of `imul`.
 
 A peephole pass runs on the final assembly at every optimization level:
 compare/materialize/branch sequences fuse into compare-and-branch when the
-condition temporary is dead, `lea`'d stack/data addresses are forwarded into
-the loads and stores that consume them (dropping the address computation when
-it is dead), jumps to the next label are removed, and `cmp $0, reg` becomes
-`test`.
+condition temporary is dead, `lea`'d stack/data addresses and register
+pointers are folded into the loads/stores that use them (dropping the address
+computation and the `%r10` round-trip when dead), jumps to the next label are
+removed, and `cmp $0, reg` becomes `test`.
 
 ### Register allocation
 
