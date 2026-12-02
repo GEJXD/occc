@@ -2800,6 +2800,72 @@ int main(void) {
 }
 |} )
 
+let test_scalar_iv _ =
+  let open Tacky in
+  let ctx = Context.create () in
+  List.iter (fun name -> Symbols.add_automatic_var ctx.symbols name ~t:Types.Int)
+    [ "arg"; "factor"; "i"; "next"; "cmp"; "product" ];
+  Symbols.add_static_var ctx.symbols "sink" ~t:Types.Int
+    ~init:Symbols.Tentative ~global:true;
+  let v name = Var name in
+  let c n = Constant (Int64.of_int n, Types.Int) in
+  let op op a b dst = Binary { op; src1 = a; src2 = b; dst = v dst } in
+  let body =
+    [ Label "entry"; Copy { src = v "arg"; dst = v "factor" }; Jump "head";
+      Label "head";
+      Phi { dst = v "i"; sources = [ ("entry", c 7); ("latch", v "next") ] };
+      op LessThan (v "i") (c 1) "cmp"; JumpIfNotZero (v "cmp", "exit");
+      Label "latch"; op Multiply (v "factor") (v "i") "product";
+      Copy { src = v "product"; dst = v "sink" };
+      op Subtract (v "i") (c 3) "next"; Jump "head";
+      Label "exit"; Return (Some (v "i")) ]
+  in
+  let cfg = Cfg.build (Scalar_iv.optimize ctx body) in
+  let has_product ins = List.exists (function Binary { op = Multiply; _ } -> true | _ -> false) ins in
+  let instructions label =
+    let b = Option.get (Cfg.block_of_label cfg label) in
+    Cfg.instrs_of_block cfg cfg.blocks.(b)
+  in
+  assert_bool "derived product is initialized before entering the loop"
+    (has_product (instructions "entry"));
+  assert_bool "latch reads the recurrence instead of multiplying"
+    (not (has_product (instructions "latch")) &&
+     List.exists (function Binary { op = Add; _ } -> true | _ -> false) (instructions "latch"))
+
+let scalar_iv_case =
+  ( "scalar_iv_steps",
+    {|
+int nested(int bound) {
+    int sum = 0;
+    for (int i = 2; i < 5; ++i)
+        for (int j = 7; j >= bound; j -= 3) sum += i * j;
+    return sum;
+}
+unsigned wrapping(unsigned factor) {
+    unsigned i = 4294967294U;
+    unsigned sum = 0;
+    for (int round = 0; round < 3; ++round) {
+        sum += i * factor;
+        i += 3U;
+    }
+    return sum;
+}
+int changing_factor(void) {
+    int factor = 3;
+    int *p = &factor;
+    int sum = 0;
+    for (int i = 2; i < 8; i += 2) {
+        sum += i * factor;
+        ++*p;
+    }
+    return sum;
+}
+int main(void) {
+    return !(nested(1) == 108 && nested(8) == 0 && wrapping(3U) == 9U
+             && changing_factor() == 52);
+}
+|} )
+
 let ssa_regressions =
   [ ( "fallthrough_phi",
       {|
@@ -2904,6 +2970,7 @@ let () =
            "sccp" >:: test_sccp;
            "gvn" >:: test_gvn;
            "ssa_value_ranges" >::: [ "ir" >:: test_value_ranges; ssa_test range_wrap_case ];
+           "ssa_scalar_iv" >::: [ "ir" >:: test_scalar_iv; ssa_test scalar_iv_case ];
            "ssa_roundtrip" >::: List.map ssa_test programs;
            "ssa_regressions" >::: List.map ssa_test ssa_regressions;
          ])

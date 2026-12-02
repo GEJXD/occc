@@ -32,6 +32,7 @@
   value_range
   sccp
  gvn
+  scalar_iv
   tacky_gen
   tacky_opt
   tacky_print

@@ -36,6 +36,7 @@ let run_codegen (ctx : Context.t) base tacky =
                   |> Value_range.optimize ctx
                   |> Sccp.optimize ctx
                   |> Gvn.optimize ctx
+                  |> Scalar_iv.optimize ctx
                   |> Ssa.cleanup ctx
                 in
                 (match chan with
