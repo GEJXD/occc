@@ -5,4 +5,4 @@
     dominating definitions are reused. Runs between Sccp.optimize and
     Ssa.destroy. *)
 
-val optimize : Tacky.instruction list -> Tacky.instruction list
+val optimize : Context.t -> Tacky.instruction list -> Tacky.instruction list

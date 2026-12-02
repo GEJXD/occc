@@ -1,6 +1,7 @@
 val fold_constants : Context.t -> Tacky.instruction list -> Tacky.instruction list
 val to_ast_unop : Tacky.unary_operator -> Ast.unary_operator
 val to_ast_binop : Tacky.binary_operator -> Ast.binary_operator
+val is_mutable_var : Context.t -> string -> bool
 val propagate_copies : Context.t -> Tacky.instruction list -> Tacky.instruction list
 val simplify_algebra : Context.t -> Tacky.instruction list -> Tacky.instruction list
 val thread_jumps : Context.t -> Tacky.instruction list -> Tacky.instruction list

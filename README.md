@@ -820,6 +820,7 @@ correctness (the kernels return a checksum byte). Two metrics per mode:
 - **asm-insns** — static instruction count of the emitted assembly (deterministic);
 - **best-ms** — best-of-N wall-clock runtime, with speedup relative to `O0/regs`.
 
-Use it to see *when* an optimization pays: `-O1` is typically ~2x over `-O0`,
-while the SSA path is not a universal win (it can regress on array/recursion
-kernels). Add kernels to `bench/bench.ml` to probe specific passes.
+Compare `O1/regs` and `O1/ssa` to measure the additional effect of SSA.
+`sccp_loop_flag` and `sccp_fixed_divisor` exercise loop-carried constants.
+`gvn_commuted_division` exercises reuse of a division across basic blocks
+when its numerator is written with reversed XOR operands.

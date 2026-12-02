@@ -94,6 +94,56 @@ int main(void) {
     return (int)(acc % 251);
 }
 |} );
+    (* SCCP proves that the mode-1 path is the only executable one. *)
+    ( "sccp_loop_flag",
+      {|
+int main(void) {
+    unsigned long acc = 7UL;
+    int mode = 1;
+    for (unsigned long i = 0UL; i < 10000000UL; i++) {
+        if (mode) {
+            acc += i & 7UL;
+            mode = 1;
+        } else {
+            acc ^= i;
+            mode = 0;
+        }
+    }
+    return (int)(acc % 251UL);
+}
+|} );
+    (* The loop starts at a fixed point of the divisor update. *)
+    ( "sccp_fixed_divisor",
+      {|
+int main(void) {
+    unsigned long acc = 0UL;
+    unsigned long divisor = 97UL;
+    for (unsigned long i = 0UL; i < 10000000UL; i++) {
+        acc += (i ^ acc) % divisor;
+        divisor = (divisor + 97UL) / 2UL;
+    }
+    return (int)(acc % 251UL);
+}
+|} );
+    (* The dominating quotient and both arms compute the same division.
+       Numbering the commuted XOR operands lets GVN reuse the quotient. *)
+    ( "gvn_commuted_division",
+      {|
+int main(void) {
+    unsigned long state = 123456789UL;
+    unsigned long total = 0UL;
+    for (unsigned long i = 0UL; i < 8000000UL; i++) {
+        unsigned long divisor = (i & 31UL) + 17UL;
+        unsigned long quotient = (state ^ i) / divisor;
+        total += quotient;
+        if (i & 1UL)
+            state += (i ^ state) / divisor;
+        else
+            state ^= (i ^ state) / divisor;
+    }
+    return (int)((total ^ state) % 251UL);
+}
+|} );
   ]
 
 (* ---------- modes ---------- *)

@@ -57,31 +57,42 @@ let renamable (ctx : Context.t) params v =
 let construct (ctx : Context.t) params body =
   if body = [] then []
   else
-    (* label every block and add a connecting copy p = p for each parameter at
-       the entry, so renaming gives the incoming parameter a first version *)
     let cfg0 = Cfg.build body in
-    let norm = ref [] in
-    Array.iter
-      (fun b ->
-        let ins = Cfg.instrs_of_block cfg0 b in
-        let label, rest =
-          match ins with
-          | Label l :: r -> (l, r)
-          | _ -> (Unique_ids.make_label ctx.ids "ssa_blk", ins)
-        in
-        norm := !norm @ [ Label label ];
-        if b.id = cfg0.entry then
-          norm :=
-            !norm
-            @ List.filter_map
-                (fun p ->
-                  if renamable ctx params p then
-                    Some (Copy { src = Var p; dst = Var p })
-                  else None)
-                params;
-        norm := !norm @ rest)
-      cfg0.blocks;
-    let cfg = Cfg.build !norm in
+    (* A back-edge to the first block needs a separate entry edge. Bind
+       incoming parameters there once, before entering the loop. *)
+    let split_entry = cfg0.blocks.(cfg0.entry).preds <> [] in
+    let prepend_param_copies tail =
+      List.fold_right
+        (fun p tail ->
+          if renamable ctx params p then Copy { src = Var p; dst = Var p } :: tail
+          else tail)
+        params tail
+    in
+    let norm =
+      Array.fold_right
+        (fun (b : Cfg.block) tail ->
+          let label, first =
+            match cfg0.instrs.(b.start) with
+            | Label l -> (l, b.start + 1)
+            | _ -> (Unique_ids.make_label ctx.ids "ssa_blk", b.start)
+          in
+          let rest = ref tail in
+          for i = b.start + b.len - 1 downto first do
+            rest := cfg0.instrs.(i) :: !rest
+          done;
+          let rest =
+            if b.id = cfg0.entry && not split_entry then prepend_param_copies !rest
+            else !rest
+          in
+          Label label :: rest)
+        cfg0.blocks []
+    in
+    let norm =
+      if split_entry then
+        Label (Unique_ids.make_label ctx.ids "ssa_entry") :: prepend_param_copies norm
+      else norm
+    in
+    let cfg = Cfg.build norm in
     let nb = Array.length cfg.blocks in
     let df = Cfg.dominance_frontiers cfg in
     let labels =
@@ -286,8 +297,8 @@ let construct (ctx : Context.t) params body =
     List.iter (fun p -> if renamable ctx params p then push p p) params;
     rename_block cfg.entry;
     let out = ref [] in
-    for b = 0 to nb - 1 do
-      out := !out @ [ Label labels.(b) ] @ phi_blocks.(b) @ instrs.(b)
+    for b = nb - 1 downto 0 do
+      out := Label labels.(b) :: (phi_blocks.(b) @ (instrs.(b) @ !out))
     done;
     !out
 
@@ -358,7 +369,8 @@ let destroy (ctx : Context.t) body =
           match last_instr (snd !blocks.(i)) with
           | Some (Jump l) -> [ idx l ]
           | Some (JumpIfZero (_, l)) | Some (JumpIfNotZero (_, l)) ->
-              idx l :: fall
+              let target = idx l in
+              if List.mem target fall then fall else target :: fall
           | Some (Return _) -> []
           | _ -> fall)
       in
@@ -368,8 +380,8 @@ let destroy (ctx : Context.t) body =
         succs;
       (idx, succs, preds)
     in
-    (* split critical edges (multi-succ -> multi-pred) so each phi copy lands
-       in a block whose only successor is the phi's block *)
+    (* Split critical edges into phi blocks so their copies run only on
+       the intended edge. *)
     let changed = ref true in
     while !changed do
       changed := false;
@@ -380,8 +392,9 @@ let destroy (ctx : Context.t) body =
         if !edge = None && List.length succs.(p) > 1 then
           List.iter
             (fun s ->
-              if !edge = None && List.length preds.(s) > 1 then
-                edge := Some (p, s))
+              if !edge = None && List.length preds.(s) > 1
+                 && List.exists (function Phi _ -> true | _ -> false) (snd !blocks.(s))
+              then edge := Some (p, s))
             succs.(p)
       done;
       match !edge with
@@ -419,9 +432,8 @@ let destroy (ctx : Context.t) body =
           let updated =
             List.mapi
               (fun i b ->
-                if i = s then (sl, new_s)
-                else if i = p && targets_sl then
-                  (pl, List.map retarget (snd !blocks.(p)))
+                let b = if i = s then (sl, new_s) else b in
+                if i = p && targets_sl then (pl, List.map retarget (snd b))
                 else b)
               (Array.to_list !blocks)
           in

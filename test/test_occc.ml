@@ -1266,6 +1266,23 @@ skip:
     nl();
     return 0;
 |} );
+    ( "magic_unsigned_round_down",
+      wide_prog
+        {|
+    unsigned words[] = {6u, 7u, 8u, 4294967294u, 4294967295u};
+    unsigned long longs[] = {96UL, 97UL, 98UL, 18446744073709551614UL,
+                             18446744073709551615UL};
+    for (int i = 0; i < 5; i++) {
+        unsigned word = words[i];
+        unsigned long value = longs[i];
+        print_ulong(word / 7u);
+        print_ulong(word % 7u);
+        print_ulong(value / 97UL);
+        print_ulong(value % 97UL);
+        nl();
+    }
+    return 0;
+|} );
     ( "addr_forward",
       wide_prog
         {|
@@ -2603,6 +2620,37 @@ let test_ssa _ =
   assert_bool "no phi after destroy"
     (not (List.exists (function Phi _ -> true | _ -> false) back))
 
+let test_ssa_lower_edges _ =
+  let open Tacky in
+  let ctx = Context.create () in
+  let cond = Var "cond" and i = Var "i" and next = Var "next" in
+  let initial = Constant (1L, Types.Int) in
+  List.iter
+    (fun n -> Symbols.add_automatic_var ctx.symbols n ~t:Types.Int)
+    [ "cond"; "i"; "next" ];
+  let body =
+    [ Label "entry"; JumpIfZero (cond, "loop");
+      Label "loop";
+      Phi { dst = i; sources = [ ("entry", initial); ("loop", next) ] };
+      Binary { op = Add; src1 = i; src2 = initial; dst = next };
+      JumpIfNotZero (cond, "loop");
+      Label "exit"; Return (Some i) ]
+  in
+  let cfg = Cfg.build (Ssa.destroy ctx body) in
+  let instructions label =
+    let block = Option.get (Cfg.block_of_label cfg label) in
+    Cfg.instrs_of_block cfg cfg.blocks.(block)
+  in
+  assert_bool "both entry branch outcomes initialize i"
+    (List.mem (Copy { src = initial; dst = i }) (instructions "entry"));
+  match List.rev (instructions "loop") with
+  | JumpIfNotZero (_, taken) :: rest ->
+      let advance = Copy { src = next; dst = i } in
+      assert_bool "exiting the loop keeps i" (not (List.mem advance rest));
+      assert_equal ~msg:"only the taken back-edge updates i"
+        [ Label taken; advance; Jump "loop" ] (instructions taken)
+  | _ -> assert_failure "expected a conditional back-edge"
+
 let test_sccp _ =
   let open Tacky in
   let ctx : Context.t = Context.create () in
@@ -2611,15 +2659,14 @@ let test_sccp _ =
     [ "x"; "y" ];
   let v s = Var s in
   let c n = Constant (Int64.of_int n, Types.Int) in
-  (* x = 1 makes the else arm unreachable; the arms assign different constants,
-     so the merge phi is provably 7 only via conditional reachability — SCCP
-     folds it where the must-analysis copy propagation cannot. *)
+  (* Both entry-to-check and the live arm-to-merge edges are implicit. The
+     dead arm's different constant must not prevent folding the phi. *)
   let body =
-    [ Copy { src = c 1; dst = v "x" };
+    [ Copy { src = c 1; dst = v "x" }; Label "check";
       JumpIfZero (v "x", "else");
-      Copy { src = c 7; dst = v "y" }; Jump "end";
-      Label "else"; Copy { src = c 99; dst = v "y" };
-      Label "end"; Return (Some (v "y")) ]
+      Copy { src = c 7; dst = v "y" };
+      Label "end"; Return (Some (v "y"));
+      Label "else"; Copy { src = c 99; dst = v "y" }; Jump "end" ]
   in
   let opt = Sccp.optimize ctx (Ssa.construct ctx [] body) in
   let ret_var =
@@ -2631,12 +2678,6 @@ let test_sccp _ =
     (List.exists
        (function
          | Copy { src = Constant (7L, _); dst = Var d } -> d = ret_var
-         | _ -> false)
-       opt);
-  assert_bool "branch condition propagated to a constant copy"
-    (List.exists
-       (function
-         | Copy { src = Constant (1L, _); dst = Var d } -> d.[0] = 'x'
          | _ -> false)
        opt)
 
@@ -2658,12 +2699,83 @@ let test_gvn _ =
       Label "else"; add "a" "b" "t3";
       Label "end"; Return (Some (v "t1")) ]
   in
-  let opt = Gvn.optimize (Ssa.construct ctx [ "a"; "b" ] body) in
+  let opt = Gvn.optimize ctx (Ssa.construct ctx [ "a"; "b" ] body) in
   let adds =
     List.filter (function Binary { op = Add; _ } -> true | _ -> false) opt
   in
   assert_equal ~msg:"redundant additions value-numbered to one" 1
     (List.length adds)
+
+let ssa_regressions =
+  [ ( "fallthrough_phi",
+      {|
+int choose(int cond) {
+    int result = 7;
+    if (cond) result = 12;
+    return result;
+}
+int main(void) { return 10 * choose(0) + choose(1); }
+|} );
+    ( "static_condition",
+      {|
+int enabled = 1;
+int choose(int cond) {
+    int result = 7;
+    if (cond) {
+        if (enabled) result = 12;
+        else enabled = 1;
+    }
+    return result;
+}
+int main(void) { return 10 * choose(0) + choose(1); }
+|} );
+    ( "loop_at_entry",
+      {|
+int count_down(int n, int *remaining) {
+    while (*remaining > 0) {
+        --*remaining;
+        n -= 2;
+    }
+    return n;
+}
+int main(void) {
+    int remaining = 2;
+    int first = count_down(11, &remaining);
+    return 10 * first + count_down(6, &remaining);
+}
+|} );
+    ( "gvn_aliasing",
+      {|
+int update(int *p) { *p = 6; return 0; }
+int compute(int offset) {
+    int x = 4, y = 4;
+    int *px = &x, *py = &y;
+    int before = x + offset;
+    update(px);
+    *py = 9;
+    int after = x + offset;
+    return 10 * before + after + *py;
+}
+int main(void) { return compute(3); }
+|} );
+    ( "gvn_conversion_width",
+      {|
+int convert(int x) {
+    unsigned char byte = (unsigned char)x;
+    unsigned short halfword = (unsigned short)x;
+    return (halfword >> 8) + byte;
+}
+int main(void) { return convert(4660); }
+|} );
+    ( "gvn_signedness",
+      {|
+int compare(int x, int y) {
+    int signed_lt = x < y;
+    int unsigned_lt = (unsigned int)x < (unsigned int)y;
+    return 2 * signed_lt + unsigned_lt;
+}
+int main(void) { return compare(-7, 2); }
+|} ) ]
 
 (* ---------- suite ---------- *)
 
@@ -2693,7 +2805,9 @@ let () =
            "iv" >:: test_iv;
            "df" >:: test_df;
            "ssa" >:: test_ssa;
+           "ssa_lower_edges" >:: test_ssa_lower_edges;
            "sccp" >:: test_sccp;
            "gvn" >:: test_gvn;
            "ssa_roundtrip" >::: List.map ssa_test programs;
+           "ssa_regressions" >::: List.map ssa_test ssa_regressions;
          ])

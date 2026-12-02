@@ -1,6 +1,6 @@
 (** Sparse conditional constant propagation on SSA form. Propagates constants
-    through a lattice (unknown / constant / overdefined) while discovering
-    which blocks are executable, so constants flow only along reachable paths
-    and dead branches are pruned. Runs between Ssa.construct and Ssa.destroy. *)
+    through a lattice (unknown / constant / overdefined) along executable
+    edges. Rewrites constant definitions for the later TACKY cleanup to
+    propagate to uses and prune dead branches. *)
 
 val optimize : Context.t -> Tacky.instruction list -> Tacky.instruction list

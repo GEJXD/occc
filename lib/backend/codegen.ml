@@ -211,7 +211,8 @@ let magic_divide (ctx : Context.t) ~magic ~signed size width n dst d op =
         ( [
             Mov (size, n1, Reg R11);
             Binary { op = Add; size; src = Imm 1L; dst = Reg R11 };
-            Cmp (size, Reg R11, n1);
+            (* A wrapped increment is below the original dividend. *)
+            Cmp (size, n1, Reg R11);
             Mov (size, Imm 0L, Reg DX);
             SetCC (B, Reg DX);
             Binary { op = Sub; size; src = Reg DX; dst = Reg R11 };

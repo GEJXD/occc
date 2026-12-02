@@ -53,6 +53,7 @@ let optimize (ctx : Context.t) body =
   else
     let cfg = Cfg.build body in
     let nb = Array.length cfg.blocks in
+    let is_mutable_var = Tacky_opt.is_mutable_var ctx in
     let arr = cfg.instrs in
     let n = Array.length arr in
     let block_of = Array.make n 0 in
@@ -78,12 +79,13 @@ let optimize (ctx : Context.t) body =
               (i :: (try Hashtbl.find uses v with Not_found -> [])))
           (reads_of ins);
         match instr_dst ins with
-        | Some (Var d) -> Hashtbl.replace defined d ()
+        | Some (Var d) when not (is_mutable_var d) -> Hashtbl.replace defined d ()
         | _ -> ())
       arr;
     let value = Hashtbl.create 64 in
     let get v = try Hashtbl.find value v with Not_found -> Unknown in
-    (* inputs (parameters / anything never defined) are not constants *)
+    (* Inputs and memory-backed variables are overdefined from entry, even
+       when a later instruction assigns directly to a memory-backed variable. *)
     Hashtbl.iter
       (fun v _ -> if not (Hashtbl.mem defined v) then Hashtbl.replace value v Overdefined)
       uses;
@@ -99,8 +101,7 @@ let optimize (ctx : Context.t) body =
     in
     let set v l =
       let l =
-        if Symbols.is_static ctx.symbols v || Symbols.is_address_taken ctx.symbols v
-        then Overdefined
+        if is_mutable_var v then Overdefined
         else
           match l with
           | Const c -> Const (Types.normalize (type_of_val ctx.symbols (Var v)) c)
@@ -189,34 +190,31 @@ let optimize (ctx : Context.t) body =
       | AddrOf { dst = Var d } | Load { dst = Var d } | AddPtr { dst = Var d }
       | FunCall { dst = Var d } ->
           set d Overdefined
-      | Jump l -> (
-          match Cfg.block_of_label cfg l with
-          | Some s -> mark_edge block_of.(i) s
-          | None -> ())
-      | JumpIfZero (v, l) | JumpIfNotZero (v, l) ->
-          let b = block_of.(i) in
-          let target = Cfg.block_of_label cfg l in
-          let fall = if b + 1 < nb then Some (b + 1) else None in
-          let zero = match arr.(i) with JumpIfZero _ -> true | _ -> false in
-          let take_target, take_fall =
-            match lv v with
-            | Const c ->
-                let is_zero = Int64.equal c 0L in
-                if zero then (is_zero, not is_zero) else (not is_zero, is_zero)
-            | Overdefined -> (true, true)
-            | Unknown -> (false, false)
-          in
-          if take_target then (
-            match target with Some s -> mark_edge b s | None -> ());
-          if take_fall then (
-            match fall with Some s -> mark_edge b s | None -> ())
       | _ -> ()
+    in
+    let eval_edges (block : Cfg.block) = function
+      | (JumpIfZero (v, l) | JumpIfNotZero (v, l)) as branch -> (
+          match lv v with
+          | Unknown -> ()
+          | Overdefined -> List.iter (mark_edge block.id) block.succs
+          | Const c ->
+              let zero = Int64.equal c 0L in
+              let taken = match branch with JumpIfZero _ -> zero | _ -> not zero in
+              if taken then
+                Option.iter (mark_edge block.id) (Cfg.block_of_label cfg l)
+              else if block.id + 1 < nb then mark_edge block.id (block.id + 1))
+      | _ -> List.iter (mark_edge block.id) block.succs
     in
     executable.(cfg.entry) <- true;
     enqueue_block cfg.entry;
     while not (Queue.is_empty wl) do
       let i = Queue.pop wl in
-      if executable.(block_of.(i)) then eval i
+      let b = block_of.(i) in
+      if executable.(b) then begin
+        eval i;
+        let block = cfg.blocks.(b) in
+        if i = block.start + block.len - 1 then eval_edges block arr.(i)
+      end
     done;
     (* rewrite pure definitions proven constant *)
     Array.map
