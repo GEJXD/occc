@@ -2866,6 +2866,71 @@ int main(void) {
 }
 |} )
 
+let test_load_aliases _ =
+  let open Tacky in
+  let ctx = Context.create () in
+  let local name t = Symbols.add_automatic_var ctx.symbols name ~t in
+  local "p" (Types.Pointer Types.Int);
+  local "other" (Types.Pointer Types.UChar);
+  List.iter (fun name -> local name Types.Int) [ "before"; "after"; "value"; "cond" ];
+  let v name = Var name in
+  let first = Load { src = v "p"; dst = v "before" } in
+  let pattern offset =
+    [ first;
+      AddPtr { ptr = v "p"; index = Constant (offset, Types.Long); scale = 1; dst = v "other" };
+      Store { src = Constant (7L, Types.UChar); dst = v "other" };
+      Load { src = v "p"; dst = v "after" }; Return (Some (v "after")) ]
+  in
+  let loads after = List.filter (function Load _ -> true | _ -> false) after in
+  assert_equal ~msg:"adjacent byte store preserves the four-byte load" 1
+    (List.length (loads (Tacky_opt.eliminate_redundant ctx (pattern 4L))));
+  assert_equal ~msg:"store to the final byte of the load forces a reload" 2
+    (List.length (loads (Tacky_opt.eliminate_redundant ctx (pattern 3L))));
+  let body =
+    [ Label "head"; first; Store { src = v "value"; dst = v "p" };
+      JumpIfNotZero (v "cond", "head"); Return (Some (v "before")) ]
+  in
+  assert_bool "the back-edge store cannot forward into the first iteration"
+    (List.mem first (Tacky_opt.eliminate_redundant ctx body))
+
+let alias_load_case =
+  ( "alias_writes",
+    {|
+int global_value = 4;
+int adjacent(int *p) {
+    int old = *p;
+    p[1] = 7;
+    return old + *p;
+}
+int overlap(unsigned *p) {
+    unsigned old = *p;
+    ((unsigned char *)p)[1] = 0;
+    return old == *p;
+}
+int changing_base(int *p, int *q, int select) {
+    int old = *p;
+    if (select) q = p;
+    *q = 7;
+    return old + *p;
+}
+int direct_change(void) {
+    int *p = &global_value;
+    int old = *p;
+    global_value = 7;
+    return old + *p;
+}
+int main(void) {
+    int a[2] = {3, 9};
+    int b = 5;
+    unsigned u = 256U;
+    int first = adjacent(a);
+    int separate = changing_base(a, &b, 0);
+    int same = changing_base(a, &b, 1);
+    return !(first == 6 && a[1] == 7 && separate == 6 && b == 7 && same == 10
+             && overlap(&u) == 0 && u == 0U && direct_change() == 11);
+}
+|} )
+
 let ssa_regressions =
   [ ( "fallthrough_phi",
       {|
@@ -2971,6 +3036,8 @@ let () =
            "gvn" >:: test_gvn;
            "ssa_value_ranges" >::: [ "ir" >:: test_value_ranges; ssa_test range_wrap_case ];
            "ssa_scalar_iv" >::: [ "ir" >:: test_scalar_iv; ssa_test scalar_iv_case ];
+           "load_aliases" >::: [ "ir" >:: test_load_aliases; differential_test alias_load_case;
+                                ssa_test ("alias_writes_ssa", snd alias_load_case) ];
            "ssa_roundtrip" >::: List.map ssa_test programs;
            "ssa_regressions" >::: List.map ssa_test ssa_regressions;
          ])

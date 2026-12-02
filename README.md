@@ -146,8 +146,8 @@ With `-O1`, a TACKY-level optimization pipeline runs to a fixed point:
 - Copy and constant propagation across basic blocks (forward must-analysis;
   entries aliasable through pointers or calls are purged)
 - Common subexpression elimination, redundant load elimination and
-  store-to-load forwarding (forward must-analysis; stores and calls
-  invalidate loads and aliasable expressions)
+  store-to-load forwarding (forward must-analysis with byte-range disjointness
+  across stores and conservative invalidation across unknown calls)
 - Function inlining: small direct calls are expanded in place (bounded
   recursive depth and a global growth budget), including aggregate
   arguments/returns whose copies are then scalarized

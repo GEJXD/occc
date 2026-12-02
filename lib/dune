@@ -34,6 +34,7 @@
  gvn
   scalar_iv
   tacky_gen
+  alias
   tacky_opt
   tacky_print
   unique_ids

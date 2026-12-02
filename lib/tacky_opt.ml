@@ -787,6 +787,7 @@ let eliminate_redundant (ctx : Context.t) body =
   let n = Array.length arr in
   if n = 0 then []
   else
+    let aliases = lazy (Alias.analyze ctx body) in
     let label_idx =
       Array.fold_left
         (fun (i, acc) instr ->
@@ -814,18 +815,38 @@ let eliminate_redundant (ctx : Context.t) body =
     for i = 0 to n - 1 do
       List.iter (fun j -> preds.(j) <- i :: preds.(j)) (succ i)
     done;
+    let depends_on d e = List.exists (function Var x -> x = d | _ -> false) (expr_vals e) in
     let kill m dst =
       match dst with
       | Var d ->
-          ExprMap.filter
-            (fun e t ->
-              t <> d
-              && not (List.exists (function Var x -> x = d | _ -> false) (expr_vals e)))
-            m
+          ExprMap.filter (fun e t -> t <> d && not (depends_on d e)) m
       | _ -> m
     in
     let invalidate_memory m =
       ExprMap.filter (fun e _ -> (not (is_load_expr e)) && expr_trackable ctx e) m
+    in
+    let define m dst =
+      let m = kill m dst in
+      match dst with Var d when is_mutable_var ctx d -> invalidate_memory m | _ -> m
+    in
+    let store m src dst =
+      let t = type_of_val ctx.symbols src in
+      let width = Types.size ctx.types t in
+      let m =
+        ExprMap.filter
+          (fun e _ ->
+            expr_trackable ctx e &&
+            match e with
+            | ELoad (address, load_type) ->
+                Alias.disjoint (Lazy.force aliases) address (Types.size ctx.types load_type) dst width
+            | _ -> true)
+          m
+      in
+      let load = ELoad (dst, t) in
+      match (dst, src) with
+      | Var _, Var s when not (is_mutable_var ctx s) && expr_trackable ctx load ->
+          ExprMap.add load s m
+      | _ -> m
     in
     let meet ms =
       match ms with
@@ -841,32 +862,28 @@ let eliminate_redundant (ctx : Context.t) body =
     in
     let transfer m instr =
       match instr with
-      | Store { src; dst } ->
-          let m' = invalidate_memory m in
-          let m'' =
-            match (dst, src) with
-            | Var _, Var s -> ExprMap.add (ELoad (dst, type_of_val ctx.symbols src)) s m'
-            | _ -> m'
-          in
-          (m'', instr)
+      | Store { src; dst } -> (store m src dst, instr)
       | FunCall { dst; _ } -> (invalidate_memory (kill m dst), instr)
-      | Copy { dst; _ } -> (kill m dst, instr)
+      | Copy { dst; _ } -> (define m dst, instr)
       | ( Unary _ | Binary _ | AddPtr _ | AddrOf _ | Load _ | SignExtend _
         | ZeroExtend _ | Truncate _ ) as i -> (
           match dst_of_instr i with
           | Some (Var d) -> (
+              let out = define m (Var d) in
               let e = expr_of_instr i (type_of_val ctx.symbols (Var d)) in
               match e with
               | Some e -> (
                   match ExprMap.find_opt e m with
                   | Some t
                     when t <> d && type_of_val ctx.symbols (Var t) = type_of_val ctx.symbols (Var d) ->
-                      (kill m (Var d), Copy { src = Var t; dst = Var d })
-                  | _ -> (ExprMap.add e d (kill m (Var d)), i))
-              | None -> (kill m (Var d), i))
+                      (out, Copy { src = Var t; dst = Var d })
+                  | _ when not (is_mutable_var ctx d || depends_on d e) ->
+                      (ExprMap.add e d out, i)
+                  | _ -> (out, i))
+              | None -> (out, i))
           | _ -> (m, i))
       | Return _ | Jump _ | JumpIfZero _ | JumpIfNotZero _ | Label _ -> (m, instr)
-      | Phi { dst; _ } -> (kill m dst, instr)
+      | Phi { dst; _ } -> (define m dst, instr)
     in
     let in_maps = Array.make n ExprMap.empty in
     let out_maps = Array.make n ExprMap.empty in
@@ -874,7 +891,7 @@ let eliminate_redundant (ctx : Context.t) body =
     while !changed do
       changed := false;
       for i = 0 to n - 1 do
-        let incoming = meet (List.map (fun p -> out_maps.(p)) preds.(i)) in
+        let incoming = if i = 0 then ExprMap.empty else meet (List.map (fun p -> out_maps.(p)) preds.(i)) in
         let outgoing, _ = transfer incoming arr.(i) in
         if
           not (ExprMap.equal Stdlib.( = ) incoming in_maps.(i))
