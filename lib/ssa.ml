@@ -426,7 +426,7 @@ let eliminate_dead_defs ctx body =
 let cleanup ctx body =
   body |> prune_cfg |> simplify_phis ctx |> eliminate_dead_defs ctx
 
-(* ---- destruction (out of SSA) ---- *)
+(* ---- labeled edges and out-of-SSA lowering ---- *)
 
 let is_term = function
   | Jump _ | JumpIfZero _ | JumpIfNotZero _ | Return _ -> true
@@ -452,7 +452,85 @@ let split_blocks body =
   | None -> ());
   List.rev !blocks
 
-let last_instr ins = match List.rev ins with x :: _ -> Some x | [] -> None
+let last_instr = function
+  | [] -> None
+  | first :: rest -> Some (List.fold_left (fun _ ins -> ins) first rest)
+
+let block_layout blocks =
+  let count = Array.length blocks in
+  let labels = Hashtbl.create count in
+  Array.iteri (fun i (label, _) -> Hashtbl.add labels label i) blocks;
+  let index label = Hashtbl.find labels label in
+  let successors i =
+    let fall = if i + 1 < count then [ i + 1 ] else [] in
+    match last_instr (snd blocks.(i)) with
+    | Some (Jump label) -> [ index label ]
+    | Some (JumpIfZero (_, label) | JumpIfNotZero (_, label)) ->
+        let target = index label in
+        if List.mem target fall then fall else target :: fall
+    | Some (Return _) -> []
+    | _ -> fall
+  in
+  (index, successors)
+
+let flatten_blocks blocks =
+  Array.fold_right (fun (label, ins) tail -> Label label :: (ins @ tail)) blocks []
+
+let insert_before_terminator ins additions =
+  if additions = [] then ins
+  else
+    match List.rev ins with
+    | last :: rest when is_term last -> List.rev_append rest (additions @ [ last ])
+    | _ -> ins @ additions
+
+let split_edge ctx blocks pred succ instructions =
+  let edge = Unique_ids.make_label ctx.Context.ids "ssa_edge" in
+  let from_label, from_code = blocks.(pred) in
+  let to_label = fst blocks.(succ) in
+  let targets_succ =
+    match last_instr from_code with
+    | Some (Jump label | JumpIfZero (_, label) | JumpIfNotZero (_, label)) -> label = to_label
+    | _ -> false
+  in
+  let rename_source = function
+    | Phi { dst; sources } ->
+        let sources = List.map (fun (l, v) -> ((if l = from_label then edge else l), v)) sources in
+        Phi { dst; sources }
+    | ins -> ins
+  in
+  let retarget = function
+    | Jump l when l = to_label -> Jump edge
+    | JumpIfZero (v, l) when l = to_label -> JumpIfZero (v, edge)
+    | JumpIfNotZero (v, l) when l = to_label -> JumpIfNotZero (v, edge)
+    | ins -> ins
+  in
+  let count = Array.length blocks in
+  (* Keep layout edges intact. A split target edge can be appended, while a
+     split fallthrough edge must immediately follow its predecessor. *)
+  let position = if targets_succ then count else pred + 1 in
+  let edge_block = (edge, instructions @ [ Jump to_label ]) in
+  let updated = Array.init (count + 1) (fun i ->
+    if i = position then edge_block
+    else
+      let i = if i < position then i else i - 1 in
+      let label, ins = blocks.(i) in
+      let ins = if i = succ then List.map rename_source ins else ins in
+      let ins = if i = pred && targets_succ then List.map retarget ins else ins in
+      (label, ins))
+  in
+  (updated, edge)
+
+let insert_on_edge ctx body ~pred ~succ instructions =
+  let blocks = Array.of_list (split_blocks body) in
+  let index, successors = block_layout blocks in
+  let p = index pred and s = index succ in
+  if successors p = [ s ] then begin
+    let label, ins = blocks.(p) in
+    blocks.(p) <- (label, insert_before_terminator ins instructions);
+    (flatten_blocks blocks, label)
+  end else
+    let blocks, edge = split_edge ctx blocks p s instructions in
+    (flatten_blocks blocks, edge)
 
 (* Sequentialize a parallel copy group (dst, src), breaking cycles with a
    temporary so swaps lower correctly. *)
@@ -482,41 +560,22 @@ let destroy (ctx : Context.t) body =
   if body = [] then []
   else
     let blocks = ref (Array.of_list (split_blocks body)) in
-    let cfg () =
-      let nb = Array.length !blocks in
-      let label_idx = Hashtbl.create 16 in
-      Array.iteri (fun i (l, _) -> Hashtbl.replace label_idx l i) !blocks;
-      let idx l = Hashtbl.find label_idx l in
-      let succs =
-        Array.init nb (fun i ->
-          let fall = if i + 1 < nb then [ i + 1 ] else [] in
-          match last_instr (snd !blocks.(i)) with
-          | Some (Jump l) -> [ idx l ]
-          | Some (JumpIfZero (_, l)) | Some (JumpIfNotZero (_, l)) ->
-              let target = idx l in
-              if List.mem target fall then fall else target :: fall
-          | Some (Return _) -> []
-          | _ -> fall)
-      in
-      let preds = Array.make nb [] in
-      Array.iteri
-        (fun i ss -> List.iter (fun j -> preds.(j) <- i :: preds.(j)) ss)
-        succs;
-      (idx, succs, preds)
-    in
     (* Split critical edges into phi blocks so their copies run only on
        the intended edge. *)
     let changed = ref true in
     while !changed do
       changed := false;
-      let _idx, succs, preds = cfg () in
+      let _, successors = block_layout !blocks in
       let nb = Array.length !blocks in
+      let succs = Array.init nb successors in
+      let pred_count = Array.make nb 0 in
+      Array.iter (List.iter (fun s -> pred_count.(s) <- pred_count.(s) + 1)) succs;
       let edge = ref None in
       for p = 0 to nb - 1 do
         if !edge = None && List.length succs.(p) > 1 then
           List.iter
             (fun s ->
-              if !edge = None && List.length preds.(s) > 1
+              if !edge = None && pred_count.(s) > 1
                  && List.exists (function Phi _ -> true | _ -> false) (snd !blocks.(s))
               then edge := Some (p, s))
             succs.(p)
@@ -525,61 +584,10 @@ let destroy (ctx : Context.t) body =
       | None -> ()
       | Some (p, s) ->
           changed := true;
-          let n = Unique_ids.make_label ctx.ids "ssa_edge" in
-          let pl = fst !blocks.(p) and sl = fst !blocks.(s) in
-          let retarget = function
-            | Jump l when l = sl -> Jump n
-            | JumpIfZero (v, l) when l = sl -> JumpIfZero (v, n)
-            | JumpIfNotZero (v, l) when l = sl -> JumpIfNotZero (v, n)
-            | x -> x
-          in
-          let new_s =
-            List.map
-              (function
-                | Phi { dst; sources } ->
-                    Phi
-                      { dst;
-                        sources =
-                          List.map
-                            (fun (l, v) -> if l = pl then (n, v) else (l, v))
-                            sources }
-                | x -> x)
-              (snd !blocks.(s))
-          in
-          let targets_sl =
-            match last_instr (snd !blocks.(p)) with
-            | Some (Jump l) | Some (JumpIfZero (_, l))
-            | Some (JumpIfNotZero (_, l)) ->
-                l = sl
-            | _ -> false
-          in
-          let updated =
-            List.mapi
-              (fun i b ->
-                let b = if i = s then (sl, new_s) else b in
-                if i = p && targets_sl then (pl, List.map retarget (snd b))
-                else b)
-              (Array.to_list !blocks)
-          in
-          if targets_sl then
-            (* jump-target edge: append the new block at the end so no
-               fallthrough edge is disturbed *)
-            blocks := Array.of_list (updated @ [ (n, [ Jump sl ]) ])
-          else begin
-            (* fallthrough edge (s = p+1): insert the new block right after p
-               so p falls through to it *)
-            let rec split_at i acc = function
-              | [] -> (List.rev acc, [])
-              | x :: rest as l ->
-                  if i = 0 then (List.rev acc, l)
-                  else split_at (i - 1) (x :: acc) rest
-            in
-            let before, after = split_at s [] updated in
-            blocks := Array.of_list (before @ [ (n, [ Jump sl ]) ] @ after)
-          end
+          blocks := fst (split_edge ctx !blocks p s [])
     done;
     (* lower phis: copies into each predecessor, sequentialized per block *)
-    let idx, _succs, _preds = cfg () in
+    let idx, _ = block_layout !blocks in
     let nb = Array.length !blocks in
     let copies = Array.make nb [] in
     Array.iteri
@@ -595,20 +603,12 @@ let destroy (ctx : Context.t) body =
             | _ -> ())
           ins)
       !blocks;
-    let insert_copies ins cs =
-      if cs = [] then ins
-      else
-        match List.rev ins with
-        | last :: rest when is_term last -> List.rev rest @ cs @ [ last ]
-        | _ -> ins @ cs
-    in
     let result =
       Array.mapi
         (fun i (l, ins) ->
           let no_phi = List.filter (function Phi _ -> false | _ -> true) ins in
           let cs = sequentialize ctx copies.(i) in
-          (l, insert_copies no_phi cs))
+          (l, insert_before_terminator no_phi cs))
         !blocks
     in
-    Array.to_list result
-    |> List.concat_map (fun (l, ins) -> Label l :: ins)
+    flatten_blocks result

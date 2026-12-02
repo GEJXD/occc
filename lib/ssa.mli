@@ -16,4 +16,11 @@ val construct :
     pure definitions while the body is still in SSA form. *)
 val cleanup : Context.t -> Tacky.instruction list -> Tacky.instruction list
 
+(** Insert nonterminating instructions on an existing edge in labeled SSA.
+    Return the updated body and the label of the effective predecessor.
+    Splitting a multi-successor edge also updates the successor's phis. *)
+val insert_on_edge :
+  Context.t -> Tacky.instruction list -> pred:string -> succ:string ->
+  Tacky.instruction list -> Tacky.instruction list * string
+
 val destroy : Context.t -> Tacky.instruction list -> Tacky.instruction list

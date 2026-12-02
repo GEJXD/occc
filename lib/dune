@@ -33,6 +33,7 @@
   sccp
  gvn
   scalar_iv
+  pre
   tacky_gen
   alias
   tacky_opt

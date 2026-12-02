@@ -2931,6 +2931,83 @@ int main(void) {
 }
 |} )
 
+let test_pre _ =
+  let open Tacky in
+  let ctx = Context.create () in
+  List.iter (fun name -> Symbols.add_automatic_var ctx.symbols name ~t:Types.Int)
+    [ "a"; "b"; "factor"; "cond"; "prior"; "picked"; "carried"; "product"; "result";
+      "i"; "next"; "next_product" ];
+  let v name = Var name in
+  let c n = Constant (Int64.of_int n, Types.Int) in
+  let binary op a b dst = Binary { op; src1 = a; src2 = b; dst = v dst } in
+  let phi name sources = Phi { dst = v name; sources } in
+  let sources name ins =
+    List.find_map (function Phi { dst; sources } when dst = v name -> Some sources | _ -> None) ins
+    |> Option.get
+  in
+  let diamond op falls_through =
+    let arm = [ Label "arm"; binary op (v "b") (v "factor") "prior"; Jump "join" ] in
+    let join =
+      [ Label "join";
+        phi "picked" [ ("entry", v "a"); ("arm", v "b") ];
+        phi "carried" [ ("entry", c 1); ("arm", v "prior") ];
+        binary op (v "factor") (v "picked") "product";
+        binary Add (v "product") (v "carried") "result"; Return (Some (v "result")) ]
+    in
+    if falls_through then
+      [ Label "entry"; JumpIfZero (v "cond", "arm") ] @ join @ arm
+    else [ Label "entry"; JumpIfZero (v "cond", "join") ] @ arm @ join
+  in
+  List.iter (fun falls_through ->
+    let opt = Pre.optimize ctx (diamond Multiply falls_through) in
+    let incoming = sources "product" opt in
+    assert_equal (v "prior") (List.assoc "arm" incoming);
+    let edge, inserted = List.find (fun (label, _) -> label <> "arm") incoming in
+    assert_bool "insertion runs on the critical edge" (edge <> "entry");
+    assert_equal (c 1) (List.assoc edge (sources "carried" opt));
+    let cfg = Cfg.build opt in
+    let block = Option.get (Cfg.block_of_label cfg edge) in
+    let edge_body = Cfg.instrs_of_block cfg cfg.blocks.(block) in
+    assert_bool "edge product uses the matching phi input"
+      (List.exists (function
+        | Binary { op = Multiply; src1; src2; dst } ->
+            dst = inserted && List.sort compare [ src1; src2 ] = [ v "a"; v "factor" ]
+        | _ -> false) edge_body)) [ false; true ];
+  let divide = binary Divide (v "factor") (v "picked") "product" in
+  assert_bool "PRE keeps a potentially trapping division at the join"
+    (List.mem divide (Pre.optimize ctx (diamond Divide false)));
+  let loop use_next =
+    [ Label "entry"; Jump "head"; Label "head";
+      phi "i" [ ("entry", v "a"); ("latch", v "next") ];
+      binary Multiply (v "i") (v "factor") "product";
+      JumpIfZero (v "cond", "exit"); Label "latch";
+      binary Add (v "i") (c 1) "next";
+      binary Multiply (v (if use_next then "next" else "i")) (v "factor") "next_product";
+      Jump "head"; Label "exit"; Return (Some (v "product")) ]
+  in
+  assert_equal (v "next_product")
+    (List.assoc "latch" (sources "product" (Pre.optimize ctx (loop true))));
+  assert_bool "the product of the previous induction value is unavailable on the back edge"
+    (List.mem (binary Multiply (v "i") (v "factor") "product") (Pre.optimize ctx (loop false)))
+
+let pre_case =
+  ( "pre_paths",
+    {|
+int product(int a, int b, int factor, int select) {
+    int value = a;
+    int extra = 1;
+    if (select) {
+        value = b;
+        extra = b * factor;
+    }
+    return factor * value + extra;
+}
+int main(void) {
+    return !(product(3, 5, 7, 0) == 22 && product(3, 5, 7, 1) == 70
+             && product(-3, -5, 7, 0) == -20 && product(-3, -5, 7, 1) == -70);
+}
+|} )
+
 let ssa_regressions =
   [ ( "fallthrough_phi",
       {|
@@ -3038,6 +3115,7 @@ let () =
            "ssa_scalar_iv" >::: [ "ir" >:: test_scalar_iv; ssa_test scalar_iv_case ];
            "load_aliases" >::: [ "ir" >:: test_load_aliases; differential_test alias_load_case;
                                 ssa_test ("alias_writes_ssa", snd alias_load_case) ];
+           "ssa_pre" >::: [ "ir" >:: test_pre; ssa_test pre_case ];
            "ssa_roundtrip" >::: List.map ssa_test programs;
            "ssa_regressions" >::: List.map ssa_test ssa_regressions;
          ])
