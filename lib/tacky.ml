@@ -58,6 +58,10 @@ type instruction =
      f is a function symbol (direct call) or a function-pointer value
      (indirect call). *)
   | FunCall of { f : tacky_val; args : tacky_val list; dst : tacky_val }
+  (* SSA form: dst = phi(v1 from predecessor label l1, v2 from l2, ...).
+     Inserted by Ssa.construct, lowered back to copies by Ssa.destroy before
+     codegen; the optimizing passes never see it. *)
+  | Phi of { dst : tacky_val; sources : (string * tacky_val) list }
 [@@deriving show]
 
 type top_level =

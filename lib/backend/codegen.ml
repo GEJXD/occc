@@ -617,6 +617,7 @@ let convert_instruction (ctx : Context.t) ~sret ~magic = function
         [ Cmp (size_of_val ctx cond, Imm 0L, convert_val cond); JmpCC (NE, target) ]
   | Tacky.Label label -> Assembly.[ Label label ]
   | Tacky.FunCall { f; args; dst } -> convert_function_call ctx f args dst
+  | Tacky.Phi _ -> failwith "Internal error: Phi must be lowered before codegen"
 
 (* copy params to their pseudoregisters *)
 let pass_params (ctx : Context.t) ~sret params =

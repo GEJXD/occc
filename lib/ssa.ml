@@ -1,0 +1,478 @@
+(* SSA construction (phi placement at dominance frontiers + dominator-tree
+   renaming) and destruction (critical-edge splitting + parallel-copy
+   lowering). See ssa.mli. Address-taken and static variables stay in memory
+   and are never renamed. *)
+
+open Tacky
+module IntSet = Set.Make (Int)
+module StringSet = Set.Make (String)
+
+let make_temp (ctx : Context.t) t =
+  let n = Unique_ids.make_temporary ctx.ids in
+  Symbols.add_automatic_var ctx.symbols n ~t;
+  n
+
+let instr_dst = function
+  | Unary { dst; _ } | Binary { dst; _ } | Copy { dst; _ }
+  | SignExtend { dst; _ } | ZeroExtend { dst; _ } | Truncate { dst; _ }
+  | AddrOf { dst; _ } | Load { dst; _ } | AddPtr { dst; _ } | FunCall { dst; _ }
+  | Phi { dst; _ } ->
+      Some dst
+  | _ -> None
+
+let vals = function Var x -> [ x ] | Constant _ -> []
+
+let reads_of = function
+  | Return o -> Option.fold ~none:[] ~some:vals o
+  | Unary { src; _ } | Copy { src; _ } | SignExtend { src; _ }
+  | ZeroExtend { src; _ } | Truncate { src; _ } | Load { src; _ } ->
+      vals src
+  | Binary { src1; src2; _ } -> vals src1 @ vals src2
+  | AddrOf { src; _ } -> [ src ]
+  | Store { src; dst } -> vals src @ vals dst
+  | AddPtr { ptr; index; _ } -> vals ptr @ vals index
+  | FunCall { f; args; _ } -> vals f @ List.concat_map vals args
+  | JumpIfZero (v, _) | JumpIfNotZero (v, _) -> vals v
+  | Phi { sources; _ } -> List.concat_map (fun (_, v) -> vals v) sources
+  | Jump _ | Label _ -> []
+
+let renamable (ctx : Context.t) params v =
+  if Symbols.is_address_taken ctx.symbols v then false
+  else
+    let is_local =
+      List.mem v params
+      ||
+      match Symbols.get_opt ctx.symbols v with
+      | Some { attrs = Symbols.LocalAttr; _ } -> true
+      | _ -> false
+    in
+    if not is_local then false
+    else
+      match Symbols.get_opt ctx.symbols v with
+      | Some { t; _ } -> not (Types.is_aggregate t)
+      | None -> true
+
+(* ---- construction ---- *)
+
+let construct (ctx : Context.t) params body =
+  if body = [] then []
+  else
+    (* label every block and add a connecting copy p = p for each parameter at
+       the entry, so renaming gives the incoming parameter a first version *)
+    let cfg0 = Cfg.build body in
+    let norm = ref [] in
+    Array.iter
+      (fun b ->
+        let ins = Cfg.instrs_of_block cfg0 b in
+        let label, rest =
+          match ins with
+          | Label l :: r -> (l, r)
+          | _ -> (Unique_ids.make_label ctx.ids "ssa_blk", ins)
+        in
+        norm := !norm @ [ Label label ];
+        if b.id = cfg0.entry then
+          norm :=
+            !norm
+            @ List.filter_map
+                (fun p ->
+                  if renamable ctx params p then
+                    Some (Copy { src = Var p; dst = Var p })
+                  else None)
+                params;
+        norm := !norm @ rest)
+      cfg0.blocks;
+    let cfg = Cfg.build !norm in
+    let nb = Array.length cfg.blocks in
+    let df = Cfg.dominance_frontiers cfg in
+    let labels =
+      Array.map
+        (fun (b : Cfg.block) ->
+          match b.label with
+          | Some l -> l
+          | None -> failwith "Internal error: ssa unlabeled block")
+        cfg.blocks
+    in
+    let preds = Array.map (fun (b : Cfg.block) -> b.preds) cfg.blocks in
+    let succs = Array.map (fun (b : Cfg.block) -> b.succs) cfg.blocks in
+    let instrs =
+      Array.map
+        (fun b ->
+          match Cfg.instrs_of_block cfg b with
+          | Label _ :: r -> r
+          | r -> r)
+        cfg.blocks
+    in
+    (* Liveness (backward dataflow) for pruned SSA: only place a phi for v where
+       v is live-in. Otherwise loop-local temporaries get phis with undefined
+       preheader sources, which out-of-SSA lowers into dead copy cycles that
+       survive DSE and inflate register pressure. *)
+    let use = Array.make nb StringSet.empty in
+    let def = Array.make nb StringSet.empty in
+    Array.iteri
+      (fun b ins ->
+        let defined = ref StringSet.empty in
+        List.iter
+          (fun i ->
+            List.iter
+              (fun v ->
+                if renamable ctx params v && not (StringSet.mem v !defined) then
+                  use.(b) <- StringSet.add v use.(b))
+              (reads_of i);
+            match instr_dst i with
+            | Some (Var v) when renamable ctx params v ->
+                defined := StringSet.add v !defined;
+                def.(b) <- StringSet.add v def.(b)
+            | _ -> ())
+          ins)
+      instrs;
+    let live_in = Array.make nb StringSet.empty in
+    let changed = ref true in
+    while !changed do
+      changed := false;
+      for b = nb - 1 downto 0 do
+        let out =
+          List.fold_left
+            (fun acc s -> StringSet.union acc live_in.(s))
+            StringSet.empty succs.(b)
+        in
+        let ins = StringSet.union use.(b) (StringSet.diff out def.(b)) in
+        if not (StringSet.equal ins live_in.(b)) then begin
+          live_in.(b) <- ins;
+          changed := true
+        end
+      done
+    done;
+    (* blocks defining each renamable variable *)
+    let defs = Hashtbl.create 16 in
+    Array.iteri
+      (fun b ins ->
+        List.iter
+          (fun i ->
+            match instr_dst i with
+            | Some (Var v) when renamable ctx params v ->
+                let s =
+                  try Hashtbl.find defs v with Not_found -> IntSet.empty
+                in
+                Hashtbl.replace defs v (IntSet.add b s)
+            | _ -> ())
+          ins)
+      instrs;
+    (* place phis at iterated dominance frontiers of the definitions *)
+    let phi_blocks = Array.make nb [] in
+    let placed = Hashtbl.create 16 in
+    Hashtbl.iter
+      (fun v defset ->
+        let wl = Queue.create () in
+        IntSet.iter (fun b -> Queue.push b wl) defset;
+        while not (Queue.is_empty wl) do
+          let b = Queue.pop wl in
+          List.iter
+            (fun m ->
+              if not (Hashtbl.mem placed (v, m)) && StringSet.mem v live_in.(m) then begin
+                Hashtbl.replace placed (v, m) ();
+                let sources =
+                  List.map (fun p -> (labels.(p), Var v)) preds.(m)
+                in
+                phi_blocks.(m) <- Phi { dst = Var v; sources } :: phi_blocks.(m);
+                Queue.push m wl
+              end)
+            df.(b)
+        done)
+      defs;
+    (* rename via dominator-tree preorder, a stack of versions per variable *)
+    let stacks = Hashtbl.create 16 in
+    let counter = Hashtbl.create 16 in
+    let push v n =
+      Hashtbl.replace stacks v
+        (n :: (try Hashtbl.find stacks v with Not_found -> []))
+    in
+    let pop v =
+      match Hashtbl.find_opt stacks v with
+      | Some (_ :: r) -> Hashtbl.replace stacks v r
+      | _ -> ()
+    in
+    let top v =
+      match Hashtbl.find_opt stacks v with Some (x :: _) -> x | _ -> v
+    in
+    let fresh v =
+      let c = try Hashtbl.find counter v with Not_found -> 0 in
+      Hashtbl.replace counter v (c + 1);
+      let n = v ^ "." ^ string_of_int c in
+      Symbols.add_automatic_var ctx.symbols n ~t:(Symbols.get ctx.symbols v).t;
+      push v n;
+      n
+    in
+    let rv = function
+      | Var v -> if renamable ctx params v then Var (top v) else Var v
+      | c -> c
+    in
+    let rename_def pushed dst =
+      match dst with
+      | Var v when renamable ctx params v ->
+          let n = fresh v in
+          pushed := v :: !pushed;
+          Var n
+      | _ -> dst
+    in
+    let rename_instr pushed ins =
+      match ins with
+      | Return v -> Return (Option.map rv v)
+      | Unary { op; src; dst } ->
+          let src = rv src in
+          Unary { op; src; dst = rename_def pushed dst }
+      | Binary { op; src1; src2; dst } ->
+          let src1 = rv src1 and src2 = rv src2 in
+          Binary { op; src1; src2; dst = rename_def pushed dst }
+      | Copy { src; dst } ->
+          let src = rv src in
+          Copy { src; dst = rename_def pushed dst }
+      | SignExtend { src; dst } ->
+          let src = rv src in
+          SignExtend { src; dst = rename_def pushed dst }
+      | ZeroExtend { src; dst } ->
+          let src = rv src in
+          ZeroExtend { src; dst = rename_def pushed dst }
+      | Truncate { src; dst } ->
+          let src = rv src in
+          Truncate { src; dst = rename_def pushed dst }
+      | AddrOf { src; dst } -> AddrOf { src; dst = rename_def pushed dst }
+      | Load { src; dst } ->
+          let src = rv src in
+          Load { src; dst = rename_def pushed dst }
+      | Store { src; dst } ->
+          let src = rv src and dst = rv dst in
+          Store { src; dst }
+      | AddPtr { ptr; index; scale; dst } ->
+          let ptr = rv ptr and index = rv index in
+          AddPtr { ptr; index; scale; dst = rename_def pushed dst }
+      | FunCall { f; args; dst } ->
+          let f = rv f and args = List.map rv args in
+          FunCall { f; args; dst = rename_def pushed dst }
+      | JumpIfZero (v, l) -> JumpIfZero (rv v, l)
+      | JumpIfNotZero (v, l) -> JumpIfNotZero (rv v, l)
+      | Jump _ | Label _ | Phi _ -> ins
+    in
+    let rec rename_block b =
+      let pushed = ref [] in
+      phi_blocks.(b) <-
+        List.map
+          (function
+            | Phi { dst = Var v; sources } when renamable ctx params v ->
+                let n = fresh v in
+                pushed := v :: !pushed;
+                Phi { dst = Var n; sources }
+            | p -> p)
+          phi_blocks.(b);
+      instrs.(b) <- List.map (rename_instr pushed) instrs.(b);
+      List.iter
+        (fun s ->
+          phi_blocks.(s) <-
+            List.map
+              (function
+                | Phi { dst; sources } ->
+                    Phi
+                      { dst;
+                        sources =
+                          List.map
+                            (fun (l, v) ->
+                              if l = labels.(b) then (l, rv v) else (l, v))
+                            sources }
+                | p -> p)
+              phi_blocks.(s))
+        succs.(b);
+      List.iter rename_block cfg.dom_children.(b);
+      List.iter pop !pushed
+    in
+    List.iter (fun p -> if renamable ctx params p then push p p) params;
+    rename_block cfg.entry;
+    let out = ref [] in
+    for b = 0 to nb - 1 do
+      out := !out @ [ Label labels.(b) ] @ phi_blocks.(b) @ instrs.(b)
+    done;
+    !out
+
+(* ---- destruction (out of SSA) ---- *)
+
+let is_term = function
+  | Jump _ | JumpIfZero _ | JumpIfNotZero _ | Return _ -> true
+  | _ -> false
+
+let split_blocks body =
+  let blocks = ref [] in
+  let cur = ref None in
+  let ins = ref [] in
+  List.iter
+    (fun i ->
+      match i with
+      | Label l ->
+          (match !cur with
+          | Some pl -> blocks := (pl, List.rev !ins) :: !blocks
+          | None -> ());
+          cur := Some l;
+          ins := []
+      | _ -> ins := i :: !ins)
+    body;
+  (match !cur with
+  | Some pl -> blocks := (pl, List.rev !ins) :: !blocks
+  | None -> ());
+  List.rev !blocks
+
+let last_instr ins = match List.rev ins with x :: _ -> Some x | [] -> None
+
+(* Sequentialize a parallel copy group (dst, src), breaking cycles with a
+   temporary so swaps lower correctly. *)
+let sequentialize (ctx : Context.t) copies =
+  let out = ref [] in
+  let rem = ref copies in
+  while !rem <> [] do
+    let srcs = List.map snd !rem in
+    match List.find_opt (fun (d, _) -> not (List.mem d srcs)) !rem with
+    | Some (d, s) ->
+        out := Copy { src = s; dst = d } :: !out;
+        rem := List.filter (fun c -> c <> (d, s)) !rem
+    | None -> (
+        match !rem with
+        | (d, s) :: _ ->
+            let t = make_temp ctx (type_of_val ctx.symbols d) in
+            out := Copy { src = s; dst = Var t } :: !out;
+            rem :=
+              List.map
+                (fun (d', s') -> (d', if s' = s then Var t else s'))
+                !rem
+        | [] -> ())
+  done;
+  List.rev !out
+
+let destroy (ctx : Context.t) body =
+  if body = [] then []
+  else
+    let blocks = ref (Array.of_list (split_blocks body)) in
+    let cfg () =
+      let nb = Array.length !blocks in
+      let label_idx = Hashtbl.create 16 in
+      Array.iteri (fun i (l, _) -> Hashtbl.replace label_idx l i) !blocks;
+      let idx l = Hashtbl.find label_idx l in
+      let succs =
+        Array.init nb (fun i ->
+          let fall = if i + 1 < nb then [ i + 1 ] else [] in
+          match last_instr (snd !blocks.(i)) with
+          | Some (Jump l) -> [ idx l ]
+          | Some (JumpIfZero (_, l)) | Some (JumpIfNotZero (_, l)) ->
+              idx l :: fall
+          | Some (Return _) -> []
+          | _ -> fall)
+      in
+      let preds = Array.make nb [] in
+      Array.iteri
+        (fun i ss -> List.iter (fun j -> preds.(j) <- i :: preds.(j)) ss)
+        succs;
+      (idx, succs, preds)
+    in
+    (* split critical edges (multi-succ -> multi-pred) so each phi copy lands
+       in a block whose only successor is the phi's block *)
+    let changed = ref true in
+    while !changed do
+      changed := false;
+      let _idx, succs, preds = cfg () in
+      let nb = Array.length !blocks in
+      let edge = ref None in
+      for p = 0 to nb - 1 do
+        if !edge = None && List.length succs.(p) > 1 then
+          List.iter
+            (fun s ->
+              if !edge = None && List.length preds.(s) > 1 then
+                edge := Some (p, s))
+            succs.(p)
+      done;
+      match !edge with
+      | None -> ()
+      | Some (p, s) ->
+          changed := true;
+          let n = Unique_ids.make_label ctx.ids "ssa_edge" in
+          let pl = fst !blocks.(p) and sl = fst !blocks.(s) in
+          let retarget = function
+            | Jump l when l = sl -> Jump n
+            | JumpIfZero (v, l) when l = sl -> JumpIfZero (v, n)
+            | JumpIfNotZero (v, l) when l = sl -> JumpIfNotZero (v, n)
+            | x -> x
+          in
+          let new_s =
+            List.map
+              (function
+                | Phi { dst; sources } ->
+                    Phi
+                      { dst;
+                        sources =
+                          List.map
+                            (fun (l, v) -> if l = pl then (n, v) else (l, v))
+                            sources }
+                | x -> x)
+              (snd !blocks.(s))
+          in
+          let targets_sl =
+            match last_instr (snd !blocks.(p)) with
+            | Some (Jump l) | Some (JumpIfZero (_, l))
+            | Some (JumpIfNotZero (_, l)) ->
+                l = sl
+            | _ -> false
+          in
+          let updated =
+            List.mapi
+              (fun i b ->
+                if i = s then (sl, new_s)
+                else if i = p && targets_sl then
+                  (pl, List.map retarget (snd !blocks.(p)))
+                else b)
+              (Array.to_list !blocks)
+          in
+          if targets_sl then
+            (* jump-target edge: append the new block at the end so no
+               fallthrough edge is disturbed *)
+            blocks := Array.of_list (updated @ [ (n, [ Jump sl ]) ])
+          else begin
+            (* fallthrough edge (s = p+1): insert the new block right after p
+               so p falls through to it *)
+            let rec split_at i acc = function
+              | [] -> (List.rev acc, [])
+              | x :: rest as l ->
+                  if i = 0 then (List.rev acc, l)
+                  else split_at (i - 1) (x :: acc) rest
+            in
+            let before, after = split_at s [] updated in
+            blocks := Array.of_list (before @ [ (n, [ Jump sl ]) ] @ after)
+          end
+    done;
+    (* lower phis: copies into each predecessor, sequentialized per block *)
+    let idx, _succs, _preds = cfg () in
+    let nb = Array.length !blocks in
+    let copies = Array.make nb [] in
+    Array.iteri
+      (fun _s (_sl, ins) ->
+        List.iter
+          (function
+            | Phi { dst; sources } ->
+                List.iter
+                  (fun (li, vi) ->
+                    let p = idx li in
+                    copies.(p) <- (dst, vi) :: copies.(p))
+                  sources
+            | _ -> ())
+          ins)
+      !blocks;
+    let insert_copies ins cs =
+      if cs = [] then ins
+      else
+        match List.rev ins with
+        | last :: rest when is_term last -> List.rev rest @ cs @ [ last ]
+        | _ -> ins @ cs
+    in
+    let result =
+      Array.mapi
+        (fun i (l, ins) ->
+          let no_phi = List.filter (function Phi _ -> false | _ -> true) ins in
+          let cs = sequentialize ctx copies.(i) in
+          (l, insert_copies no_phi cs))
+        !blocks
+    in
+    Array.to_list result
+    |> List.concat_map (fun (l, ins) -> Label l :: ins)

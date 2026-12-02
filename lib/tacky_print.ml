@@ -69,6 +69,12 @@ let pp_instruction out = function
       Format.fprintf out "%a = %a(%a)" pp_tacky_val dst pp_tacky_val f
         Format.(pp_print_list ~pp_sep:comma_sep pp_tacky_val)
         args
+  | Phi { dst; sources } ->
+      Format.fprintf out "%a = phi(%a)" pp_tacky_val dst
+        Format.(
+          pp_print_list ~pp_sep:comma_sep (fun out (l, v) ->
+              Format.fprintf out "%a from %s" pp_tacky_val v l))
+        sources
 
 let pp_function_definition global name params out body =
   Format.pp_open_vbox out 0;
@@ -119,4 +125,17 @@ let debug_print_tacky (ctx : Context.t) src_filename tacky_prog =
     let chan = open_out tacky_file in
     let formatter = Format.formatter_of_out_channel chan in
     pp_program ctx formatter tacky_prog;
+    close_out chan)
+
+let debug_print_cfg (ctx : Context.t) src_filename (Program tls) =
+  if ctx.settings.debug then (
+    let cfg_file = Filename.chop_extension src_filename ^ ".debug.cfg" in
+    let chan = open_out cfg_file in
+    List.iter
+      (function
+        | Function { name; body; _ } ->
+            Printf.fprintf chan "function %s:\n%s\n" name
+              (Cfg.dump (Cfg.build body))
+        | StaticVariable _ -> ())
+      tls;
     close_out chan)

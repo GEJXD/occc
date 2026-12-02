@@ -20,9 +20,40 @@ let run_tacky ctx base ast =
 
 let run_codegen (ctx : Context.t) base tacky =
   let tacky =
+    if ctx.settings.ssa then
+      let (Tacky.Program tls) = tacky in
+      let chan =
+        if ctx.settings.debug then
+          Some (open_out (Filename.chop_extension base ^ ".debug.ssa.tacky"))
+        else None
+      in
+      let tls =
+        List.map
+          (function
+            | Tacky.Function f ->
+                let ssa =
+                  Gvn.optimize
+                    (Sccp.optimize ctx (Ssa.construct ctx f.params f.body))
+                in
+                (match chan with
+                | Some c ->
+                    Tacky_print.pp_program ctx
+                      (Format.formatter_of_out_channel c)
+                      (Tacky.Program [ Tacky.Function { f with body = ssa } ])
+                | None -> ());
+                Tacky.Function { f with body = Ssa.destroy ctx ssa }
+            | sv -> sv)
+          tls
+      in
+      (match chan with Some c -> close_out c | None -> ());
+      Tacky.Program tls
+    else tacky
+  in
+  let tacky =
     if ctx.settings.opt_level >= 1 then Tacky_opt.optimize_program ctx tacky
     else tacky
   in
+  Tacky_print.debug_print_cfg ctx base tacky;
   let asm = Codegen.codegen ctx tacky in
   if ctx.settings.debug then
     Emit.emit ctx (Filename.chop_extension base ^ ".prealloc.debug.s") asm;

@@ -45,7 +45,7 @@ let mode_name (opt, regalloc) =
 (* Compile [src] with occc in the given mode; return the executable path. *)
 let occc_exe src (opt, regalloc) =
   let settings =
-    { Settings.platform = Settings.Linux; debug = false; opt_level = opt; regalloc }
+    { Settings.platform = Settings.Linux; debug = false; opt_level = opt; regalloc; ssa = false }
   in
   Compile.compile ~settings Settings.Executable src;
   let asm = Filename.chop_extension src ^ ".s" in
@@ -81,6 +81,34 @@ let differential_test (name, source) =
             ~printer:(fun (o, c) -> Printf.sprintf "exit=%d out=%S" c o)
             expected actual)
         modes)
+
+(* SSA round-trip: construct phi nodes, lower them, then compile and compare
+   against gcc — proves construction + destruction preserve semantics. *)
+let ssa_exe src =
+  let settings =
+    { Settings.platform = Settings.Linux; debug = false; opt_level = 1;
+      regalloc = true; ssa = true }
+  in
+  Compile.compile ~settings Settings.Executable src;
+  let asm = Filename.chop_extension src ^ ".s" in
+  let exe = Filename.chop_extension src ^ ".ssa.exe" in
+  let _, code = run_capture "gcc" [ asm; "-o"; exe ] in
+  if code <> 0 then failwith "gcc failed to assemble SSA output";
+  exe
+
+let ssa_test (name, source) =
+  name >:: fun _ ->
+  with_temp_dir (fun dir ->
+      let src = Filename.concat dir (name ^ ".c") in
+      Out_channel.with_open_text src (fun oc -> output_string oc source);
+      let ref_exe = gcc_exe src in
+      let expected = run_capture ref_exe [] in
+      let exe = ssa_exe src in
+      let actual = run_capture exe [] in
+      assert_equal
+        ~msg:(Printf.sprintf "%s [ssa]" name)
+        ~printer:(fun (o, c) -> Printf.sprintf "exit=%d out=%S" c o)
+        expected actual)
 
 (* ---------- shared printing prelude (within the supported C subset) ---------- *)
 
@@ -1443,6 +1471,110 @@ skip:
        int f = e;\n\
        return (z == 123456) && (uz == 4000000000U) && (b == 370368) && (f == 65) ? 0 : 1;\n\
        }\n" );
+    ( "licm_nested",
+      prog
+        {|
+    int n = 5, m = 3, s = 0;
+    for (int i = 0; i < n * m; i++)
+      for (int j = 0; j < 4; j++)
+        s += i * j;
+    print_int(s); nl();
+    return 0;
+|} );
+    ( "licm_reset",
+      prog
+        {|
+    int s = 0;
+    for (int i = 0; i < 6; i++) {
+      int t = 0;
+      for (int j = 0; j < i; j++) t += j;
+      s += t;
+    }
+    print_int(s); nl();
+    return 0;
+|} );
+    ( "licm_zero_iter",
+      prog
+        {|
+    int x = 7;
+    for (int i = 0; i < 0; i++) x = 99;
+    print_int(x); nl();
+    return 0;
+|} );
+    ( "licm_while",
+      prog
+        {|
+    int s = 0, n = 4;
+    while (n > 0) { s += n * n; n--; }
+    print_int(s); nl();
+    return 0;
+|} );
+    ( "licm_invariant_load",
+      prog
+        {|
+    int a[1]; a[0] = 9;
+    int s = 0;
+    for (int i = 0; i < 5; i++) s += a[0];
+    print_int(s); nl();
+    return 0;
+|} );
+    ( "iv_sum",
+      prog
+        {|
+    int a[5]; a[0]=1;a[1]=2;a[2]=3;a[3]=4;a[4]=5;
+    int s = 0;
+    for (int i = 0; i < 5; i++) s += a[i];
+    print_int(s); nl();
+    return 0;
+|} );
+    ( "iv_decr",
+      prog
+        {|
+    int a[5]; a[0]=1;a[1]=2;a[2]=3;a[3]=4;a[4]=5;
+    int s = 0;
+    for (int i = 4; i >= 0; i--) s += a[i];
+    print_int(s); nl();
+    return 0;
+|} );
+    ( "iv_nonzero_start",
+      prog
+        {|
+    int a[8]; int s = 0;
+    for (int i = 0; i < 8; i++) a[i] = i;
+    for (int i = 7; i >= 2; i--) s += a[i];
+    print_int(s); nl();
+    return 0;
+|} );
+    ( "iv_struct",
+      prog
+        {|
+    struct P { int x; int y; };
+    struct P a[4]; int s = 0;
+    for (int i = 0; i < 4; i++) { a[i].x = i; a[i].y = 2*i; }
+    for (int i = 0; i < 4; i++) s += a[i].x + a[i].y;
+    print_int(s); nl();
+    return 0;
+|} );
+    ( "iv_two_arrays",
+      prog
+        {|
+    int a[4]; int b[4]; int s = 0;
+    for (int i = 0; i < 4; i++) { a[i] = i; b[i] = 10*i; }
+    for (int i = 0; i < 4; i++) s += a[i] + b[i];
+    print_int(s); nl();
+    return 0;
+|} );
+    ( "iv_nested_array",
+      prog
+        {|
+    int a[3][3]; int s = 0;
+    for (int i = 0; i < 3; i++)
+      for (int j = 0; j < 3; j++) a[i][j] = i + j;
+    for (int i = 0; i < 3; i++)
+      for (int j = 0; j < 3; j++) s += a[i][j];
+    print_int(s); nl();
+    return 0;
+|} );
   ]
 
 (* Helper declarations/definitions injected for specific programs. *)
@@ -2100,6 +2232,7 @@ let test_driver _ =
       debug = false;
       opt_level = 0;
       regalloc = true;
+      ssa = false;
     }
   in
   let source = "int main(void){ return 0; }\n" in
@@ -2156,6 +2289,382 @@ let test_context _ =
   assert_bool "independent context has independent tables"
     (Symbols.get_opt c2.symbols "isolated" = None)
 
+(* ---------- CFG: dominators and natural loops ---------- *)
+
+let test_cfg _ =
+  let open Tacky in
+  let c i = Constant (i, Types.Int) in
+  let v s = Var s in
+  let copy s d = Copy { src = s; dst = d } in
+  let cmp dst = Binary { op = LessThan; src1 = v "i"; src2 = v "n"; dst } in
+  (* straight line: one block, no loops *)
+  let straight = Cfg.build [ copy (c 1L) (v "x"); Return (Some (v "x")) ] in
+  assert_equal ~msg:"straight blocks" 1 (Array.length straight.blocks);
+  assert_equal ~msg:"straight idom" [| 0 |] straight.idom;
+  assert_equal ~msg:"straight loops" [||] straight.loops;
+  assert_equal ~msg:"straight depth" [| 0 |] straight.depth;
+  (* diamond: merge is dominated by the entry, not by either arm *)
+  let diamond =
+    Cfg.build
+      [ JumpIfZero (v "c", "else");
+        copy (v "a") (v "x"); Jump "end";
+        Label "else"; copy (v "b") (v "x");
+        Label "end"; Return (Some (v "x")) ]
+  in
+  assert_equal ~msg:"diamond idom" [| 0; 0; 0; 0 |] diamond.idom;
+  assert_equal ~msg:"diamond back edges" [] diamond.back_edges;
+  assert_equal ~msg:"diamond loops" [||] diamond.loops;
+  assert_bool "entry dominates merge" (Cfg.dominates diamond 0 3);
+  assert_bool "arm does not dominate merge" (not (Cfg.dominates diamond 1 3));
+  (* canonical loop with a preheader: b0 -> b1(header) <-> b2, b3 exit *)
+  let loop =
+    Cfg.build
+      [ copy (c 0L) (v "i");
+        Label "top"; cmp (v "t"); JumpIfZero (v "t", "exit");
+        copy (v "i") (v "x"); Jump "top";
+        Label "exit"; Return (Some (v "x")) ]
+  in
+  assert_equal ~msg:"loop idom" [| 0; 0; 1; 1 |] loop.idom;
+  assert_equal ~msg:"loop back edges" [ (2, 1) ] loop.back_edges;
+  assert_equal ~msg:"loop depth" [| 0; 1; 1; 0 |] loop.depth;
+  assert_equal ~msg:"loop count" 1 (Array.length loop.loops);
+  let l = loop.loops.(0) in
+  assert_equal ~msg:"loop header" 1 l.header;
+  assert_equal ~msg:"loop body" [ 1; 2 ] l.blocks;
+  assert_equal ~msg:"loop parent" None l.parent;
+  assert_equal ~msg:"loop preheader" (Some 0) l.preheader;
+  assert_equal ~msg:"label lookup" (Some 1) (Cfg.block_of_label loop "top");
+  (* nested loops: inner depth 2, parent/children, both preheaders *)
+  let nested =
+    Cfg.build
+      [ copy (c 0L) (v "i");
+        Label "outer"; cmp (v "t1"); JumpIfZero (v "t1", "exit");
+        copy (c 0L) (v "j");
+        Label "inner";
+        Binary { op = LessThan; src1 = v "j"; src2 = v "m"; dst = v "t2" };
+        JumpIfZero (v "t2", "inner_end");
+        copy (v "j") (v "x"); Jump "inner";
+        Label "inner_end"; copy (v "i") (v "y"); Jump "outer";
+        Label "exit"; Return (Some (v "x")) ]
+  in
+  assert_equal ~msg:"nested idom" [| 0; 0; 1; 2; 3; 3; 1 |] nested.idom;
+  assert_equal ~msg:"nested back edges" [ (4, 3); (5, 1) ] nested.back_edges;
+  assert_equal ~msg:"nested depth" [| 0; 1; 1; 2; 2; 1; 0 |] nested.depth;
+  assert_equal ~msg:"nested loop count" 2 (Array.length nested.loops);
+  let outer = nested.loops.(0) and inner = nested.loops.(1) in
+  assert_equal ~msg:"outer header" 1 outer.header;
+  assert_equal ~msg:"outer body" [ 1; 2; 3; 4; 5 ] outer.blocks;
+  assert_equal ~msg:"outer children" [ 1 ] outer.children;
+  assert_equal ~msg:"outer preheader" (Some 0) outer.preheader;
+  assert_equal ~msg:"inner header" 3 inner.header;
+  assert_equal ~msg:"inner body" [ 3; 4 ] inner.blocks;
+  assert_equal ~msg:"inner parent" (Some 0) inner.parent;
+  assert_equal ~msg:"inner preheader" (Some 2) inner.preheader;
+  assert_bool "outer header dominates inner body" (Cfg.dominates nested 1 4);
+  (* continue: two back edges to one header merge into a single loop *)
+  let cont =
+    Cfg.build
+      [ Label "top"; JumpIfZero (v "c", "exit");
+        JumpIfZero (v "d", "L2");
+        Jump "top";
+        Label "L2"; Jump "top";
+        Label "exit"; Return (Some (c 0L)) ]
+  in
+  assert_equal ~msg:"continue back edges" [ (2, 0); (3, 0) ] cont.back_edges;
+  assert_equal ~msg:"continue loop count" 1 (Array.length cont.loops);
+  assert_equal ~msg:"continue body" [ 0; 1; 2; 3 ] cont.loops.(0).blocks;
+  assert_equal ~msg:"continue merged edges"
+    [ (2, 0); (3, 0) ] cont.loops.(0).back_edges;
+  (* unreachable block has no dominator and joins no loop *)
+  let unreach =
+    Cfg.build
+      [ Jump "L"; copy (c 2L) (v "dead"); Label "L"; Return (Some (c 0L)) ]
+  in
+  assert_equal ~msg:"unreachable idom" [| 0; -1; 0 |] unreach.idom;
+  assert_equal ~msg:"unreachable back edges" [] unreach.back_edges;
+  assert_bool "entry does not dominate unreachable"
+    (not (Cfg.dominates unreach 0 1));
+  (* self loop *)
+  let self = Cfg.build [ Label "L"; Jump "L" ] in
+  assert_equal ~msg:"self back edge" [ (0, 0) ] self.back_edges;
+  assert_equal ~msg:"self body" [ 0 ] self.loops.(0).blocks;
+  assert_equal ~msg:"self depth" [| 1 |] self.depth;
+  (* empty body *)
+  let empty = Cfg.build [] in
+  assert_equal ~msg:"empty blocks" 0 (Array.length empty.blocks);
+  assert_equal ~msg:"empty loops" [||] empty.loops
+
+(* ---------- LICM: loop-invariant code motion ---------- *)
+
+let test_licm _ =
+  let open Tacky in
+  let ctx : Context.t = Context.create () in
+  List.iter
+    (fun n -> Symbols.add_automatic_var ctx.symbols n ~t:Types.Int)
+    [ "i"; "n"; "m"; "t"; "c"; "j"; "x" ];
+  let v s = Var s in
+  let k i = Constant (i, Types.Int) in
+  let hoist = Tacky_opt.hoist_loop_invariants ctx in
+  (* invariant product in the loop guard moves to the existing preheader *)
+  let body =
+    [ Copy { src = k 0L; dst = v "i" };
+      Label "top";
+      Binary { op = Multiply; src1 = v "n"; src2 = v "m"; dst = v "t" };
+      Binary { op = LessThan; src1 = v "i"; src2 = v "t"; dst = v "c" };
+      JumpIfZero (v "c", "exit");
+      Binary { op = Add; src1 = v "i"; src2 = k 1L; dst = v "i" };
+      Jump "top";
+      Label "exit";
+      Return (Some (v "i")) ]
+  in
+  assert_equal ~msg:"hoist invariant product"
+    [ Copy { src = k 0L; dst = v "i" };
+      Binary { op = Multiply; src1 = v "n"; src2 = v "m"; dst = v "t" };
+      Label "top";
+      Binary { op = LessThan; src1 = v "i"; src2 = v "t"; dst = v "c" };
+      JumpIfZero (v "c", "exit");
+      Binary { op = Add; src1 = v "i"; src2 = k 1L; dst = v "i" };
+      Jump "top";
+      Label "exit";
+      Return (Some (v "i")) ]
+    (hoist body);
+  (* a result read after the loop is not hoisted (zero-iteration safety) *)
+  let liveout =
+    [ Copy { src = k 7L; dst = v "x" };
+      Label "top";
+      JumpIfZero (v "c", "exit");
+      Copy { src = k 99L; dst = v "x" };
+      Jump "top";
+      Label "exit";
+      Return (Some (v "x")) ]
+  in
+  assert_equal ~msg:"live-out result stays" liveout (hoist liveout);
+  (* a variable with a second, variant definition (induction reset) is not
+     hoisted out of the loop *)
+  let reset =
+    [ Label "top";
+      JumpIfZero (v "c", "exit");
+      Copy { src = k 0L; dst = v "j" };
+      Binary { op = Add; src1 = v "j"; src2 = k 1L; dst = v "j" };
+      Jump "top";
+      Label "exit";
+      Return (Some (v "j")) ]
+  in
+  assert_equal ~msg:"multi-def reset stays" reset (hoist reset);
+  (* an entry-header loop gets a fresh preheader when something hoists *)
+  let entry =
+    [ Label "top";
+      Binary { op = Multiply; src1 = v "n"; src2 = v "m"; dst = v "t" };
+      Binary { op = LessThan; src1 = v "i"; src2 = v "t"; dst = v "c" };
+      JumpIfZero (v "c", "exit");
+      Binary { op = Add; src1 = v "i"; src2 = k 1L; dst = v "i" };
+      Jump "top";
+      Label "exit";
+      Return (Some (v "i")) ]
+  in
+  assert_equal ~msg:"entry preheader created"
+    [ Label "licm_pre.0";
+      Binary { op = Multiply; src1 = v "n"; src2 = v "m"; dst = v "t" };
+      Jump "top";
+      Label "top";
+      Binary { op = LessThan; src1 = v "i"; src2 = v "t"; dst = v "c" };
+      JumpIfZero (v "c", "exit");
+      Binary { op = Add; src1 = v "i"; src2 = k 1L; dst = v "i" };
+      Jump "top";
+      Label "exit";
+      Return (Some (v "i")) ]
+    (hoist entry)
+
+(* ---------- IV: induction-variable strength reduction ---------- *)
+
+let test_iv _ =
+  let open Tacky in
+  let ctx : Context.t = Context.create () in
+  Symbols.add_automatic_var ctx.symbols "i" ~t:Types.Int;
+  Symbols.add_automatic_var ctx.symbols "b" ~t:(Types.Pointer Types.Int);
+  Symbols.add_automatic_var ctx.symbols "addr" ~t:(Types.Pointer Types.Int);
+  Symbols.add_automatic_var ctx.symbols "v" ~t:Types.Int;
+  let v s = Var s in
+  let k i = Constant (i, Types.Int) in
+  let reduce = Tacky_opt.reduce_induction_variables ctx in
+  (* a[i] with invariant pointer base b and basic IV i: the AddPtr becomes a
+     copy of a derived pointer that advances by scale*step in the latch *)
+  let body =
+    [ Copy { src = k 0L; dst = v "i" };
+      Label "top";
+      AddPtr { ptr = v "b"; index = v "i"; scale = 4; dst = v "addr" };
+      Load { src = v "addr"; dst = v "v" };
+      Binary { op = Add; src1 = v "i"; src2 = k 1L; dst = v "i" };
+      Jump "top";
+      Label "exit";
+      Return (Some (v "i")) ]
+  in
+  let p = Var "tmp.0" in
+  assert_equal ~msg:"iv strength reduction"
+    [ Copy { src = k 0L; dst = v "i" };
+      AddPtr { ptr = v "b"; index = v "i"; scale = 4; dst = p };
+      Label "top";
+      Copy { src = p; dst = v "addr" };
+      Load { src = v "addr"; dst = v "v" };
+      Binary { op = Add; src1 = v "i"; src2 = k 1L; dst = v "i" };
+      Binary { op = Add; src1 = p; src2 = Constant (4L, Types.Pointer Types.Int); dst = p };
+      Jump "top";
+      Label "exit";
+      Return (Some (v "i")) ]
+    (reduce body);
+  (* a base defined in the loop by a non-AddrOf is not invariant: no change *)
+  let variant_base =
+    [ Copy { src = k 0L; dst = v "i" };
+      Label "top";
+      Binary { op = Add; src1 = v "i"; src2 = k 0L; dst = v "b" };
+      AddPtr { ptr = v "b"; index = v "i"; scale = 4; dst = v "addr" };
+      Load { src = v "addr"; dst = v "v" };
+      Binary { op = Add; src1 = v "i"; src2 = k 1L; dst = v "i" };
+      Jump "top";
+      Label "exit";
+      Return (Some (v "i")) ]
+  in
+  assert_equal ~msg:"variant base unchanged" variant_base (reduce variant_base);
+  (* two in-loop definitions of i: not a basic IV, no change *)
+  let multidef =
+    [ Copy { src = k 0L; dst = v "i" };
+      Label "top";
+      AddPtr { ptr = v "b"; index = v "i"; scale = 4; dst = v "addr" };
+      Load { src = v "addr"; dst = v "v" };
+      Binary { op = Add; src1 = v "i"; src2 = k 1L; dst = v "i" };
+      Binary { op = Add; src1 = v "i"; src2 = k 1L; dst = v "i" };
+      Jump "top";
+      Label "exit";
+      Return (Some (v "i")) ]
+  in
+  assert_equal ~msg:"multi-def IV unchanged" multidef (reduce multidef)
+
+(* ---------- SSA: dominance frontiers, construction, round-trip ---------- *)
+
+let test_df _ =
+  let open Tacky in
+  let v s = Var s in
+  let body =
+    [ JumpIfZero (v "c", "else");
+      Copy { src = v "a"; dst = v "x" }; Jump "end";
+      Label "else"; Copy { src = v "b"; dst = v "x" };
+      Label "end"; Return (Some (v "x")) ]
+  in
+  let cfg = Cfg.build body in
+  assert_equal ~msg:"diamond dominance frontiers"
+    [| []; [ 3 ]; [ 3 ]; [] |]
+    (Cfg.dominance_frontiers cfg)
+
+let test_ssa _ =
+  let open Tacky in
+  let ctx : Context.t = Context.create () in
+  List.iter
+    (fun n -> Symbols.add_automatic_var ctx.symbols n ~t:Types.Int)
+    [ "a"; "b"; "c"; "x" ];
+  let v s = Var s in
+  let body =
+    [ JumpIfZero (v "c", "else");
+      Copy { src = v "a"; dst = v "x" }; Jump "end";
+      Label "else"; Copy { src = v "b"; dst = v "x" };
+      Label "end"; Return (Some (v "x")) ]
+  in
+  let ssa = Ssa.construct ctx [] body in
+  (* a two-source phi for x is placed at the merge block *)
+  assert_bool "phi placed at merge"
+    (List.exists
+       (function Phi { sources; _ } -> List.length sources = 2 | _ -> false)
+       ssa);
+  (* every variable version is assigned exactly once *)
+  let defs = Hashtbl.create 16 in
+  List.iter
+    (fun ins ->
+      let dst =
+        match ins with
+        | Phi { dst = Var d; _ } | Copy { dst = Var d; _ }
+        | Unary { dst = Var d; _ } | Binary { dst = Var d; _ }
+        | SignExtend { dst = Var d; _ } | ZeroExtend { dst = Var d; _ }
+        | Truncate { dst = Var d; _ } | AddrOf { dst = Var d; _ }
+        | Load { dst = Var d; _ } | AddPtr { dst = Var d; _ }
+        | FunCall { dst = Var d; _ } ->
+            Some d
+        | _ -> None
+      in
+      match dst with
+      | Some d ->
+          Hashtbl.replace defs d
+            (1 + try Hashtbl.find defs d with Not_found -> 0)
+      | None -> ())
+    ssa;
+  Hashtbl.iter
+    (fun d c -> assert_equal ~msg:("single assignment " ^ d) 1 c)
+    defs;
+  (* destruction removes all phis *)
+  let back = Ssa.destroy ctx ssa in
+  assert_bool "no phi after destroy"
+    (not (List.exists (function Phi _ -> true | _ -> false) back))
+
+let test_sccp _ =
+  let open Tacky in
+  let ctx : Context.t = Context.create () in
+  List.iter
+    (fun n -> Symbols.add_automatic_var ctx.symbols n ~t:Types.Int)
+    [ "x"; "y" ];
+  let v s = Var s in
+  let c n = Constant (Int64.of_int n, Types.Int) in
+  (* x = 1 makes the else arm unreachable; the arms assign different constants,
+     so the merge phi is provably 7 only via conditional reachability — SCCP
+     folds it where the must-analysis copy propagation cannot. *)
+  let body =
+    [ Copy { src = c 1; dst = v "x" };
+      JumpIfZero (v "x", "else");
+      Copy { src = c 7; dst = v "y" }; Jump "end";
+      Label "else"; Copy { src = c 99; dst = v "y" };
+      Label "end"; Return (Some (v "y")) ]
+  in
+  let opt = Sccp.optimize ctx (Ssa.construct ctx [] body) in
+  let ret_var =
+    match List.find (function Return _ -> true | _ -> false) opt with
+    | Return (Some (Var s)) -> s
+    | _ -> assert false
+  in
+  assert_bool "merge phi folded to the reachable arm's constant"
+    (List.exists
+       (function
+         | Copy { src = Constant (7L, _); dst = Var d } -> d = ret_var
+         | _ -> false)
+       opt);
+  assert_bool "branch condition propagated to a constant copy"
+    (List.exists
+       (function
+         | Copy { src = Constant (1L, _); dst = Var d } -> d.[0] = 'x'
+         | _ -> false)
+       opt)
+
+let test_gvn _ =
+  let open Tacky in
+  let ctx : Context.t = Context.create () in
+  List.iter
+    (fun n -> Symbols.add_automatic_var ctx.symbols n ~t:Types.Int)
+    [ "a"; "b"; "t1"; "t2"; "t3" ];
+  let v s = Var s in
+  let add x y dst = Binary { op = Add; src1 = v x; src2 = v y; dst = v dst } in
+  (* a+b in the entry dominates b+a (then arm) and a+b (else arm); all three
+     must value-number to the single entry computation, across blocks and
+     operand order — beyond what the syntactic CSE can match. *)
+  let body =
+    [ add "a" "b" "t1";
+      JumpIfZero (v "a", "else");
+      add "b" "a" "t2"; Jump "end";
+      Label "else"; add "a" "b" "t3";
+      Label "end"; Return (Some (v "t1")) ]
+  in
+  let opt = Gvn.optimize (Ssa.construct ctx [ "a"; "b" ] body) in
+  let adds =
+    List.filter (function Binary { op = Add; _ } -> true | _ -> false) opt
+  in
+  assert_equal ~msg:"redundant additions value-numbered to one" 1
+    (List.length adds)
+
 (* ---------- suite ---------- *)
 
 let () =
@@ -2179,4 +2688,12 @@ let () =
            "type_errors" >:: test_type_errors;
            "driver" >:: test_driver;
            "context" >:: test_context;
+           "cfg" >:: test_cfg;
+           "licm" >:: test_licm;
+           "iv" >:: test_iv;
+           "df" >:: test_df;
+           "ssa" >:: test_ssa;
+           "sccp" >:: test_sccp;
+           "gvn" >:: test_gvn;
+           "ssa_roundtrip" >::: List.map ssa_test programs;
          ])

@@ -24,6 +24,7 @@
 10. [诊断与命令行](#10-诊断与命令行)
 11. [测试：怎么保证没写错](#11-测试怎么保证没写错)
 12. [学习路径与动手实验](#12-学习路径与动手实验)
+13. [基准测试：用测量驱动优化](#13-基准测试用测量驱动优化)
 - [附录 A：关键数据结构速查](#附录-a关键数据结构速查)
 - [附录 B：支持与不支持的 C 特性](#附录-b支持与不支持的-c-特性)
 
@@ -78,6 +79,10 @@ flowchart TD
 | `lib/const_eval.ml` | 常量表达式求值 |
 | `lib/tacky.ml`, `tacky_gen.ml` | 中间表示定义、AST→TACKY |
 | `lib/tacky_opt.ml` | TACKY 优化管线 |
+| `lib/cfg.ml` | 控制流分析：基本块 / 支配树 / 自然循环（纯分析） |
+| `lib/ssa.ml` | SSA 构造（phi 放置 + 重命名）与销毁（出 SSA） |
+| `lib/sccp.ml` | SSA 上的稀疏条件常量传播（SCCP） |
+| `lib/gvn.ml` | SSA 上的全局值编号（GVN） |
 | `lib/backend/codegen.ml` | TACKY→汇编 IR |
 | `lib/backend/regalloc.ml` | 图着色寄存器分配 |
 | `lib/backend/replace_pseudos.ml` | 伪寄存器→栈槽 |
@@ -88,6 +93,63 @@ flowchart TD
 | `lib/compile.ml`, `driver.ml`, `bin/main.ml` | 流水线 / 文件编排 / CLI |
 | `lib/ast_print.ml`, `tacky_print.ml` | 调试打印 |
 | `test/test_occc.ml` | 差分 + 单元测试 |
+
+### 一个完整例子：看着程序被一步步化简
+
+抽象的流水线不如一个具体例子。拿这段小程序：
+
+```c
+int add(int a, int b) { return a + b; }
+int main(void) {
+    int x = 2 + 3 * 4;
+    int y = add(x, 5);
+    if (y > 20) return y;
+    return 0;
+}
+```
+
+**词法**（`--lex`）：字符变成带位置的 token，字面量已带上类型：
+`ex.c:3:13: constant(2:int)`、`constant(3:int)`、`constant(4:int)`。
+
+**语法 + 语义**（`--parse -d`）：变成 AST——`3*4` 因优先级高成为 `2+…` 的右子树；
+名字解析把 `x`/`y` 改成唯一名 `x.2`/`y.3`，避免重名。
+
+**TACKY**（`--tacky -d`，优化前）：树拍平成三地址码，每个中间结果一个临时量：
+
+```
+global main():
+    tmp.5 = 3 * 4
+    tmp.6 = 2 + tmp.5
+    x.2 = tmp.6
+    tmp.7 = add(x.2, 5)
+    y.3 = tmp.7
+    tmp.8 = y.3 > 20
+    JumpIfZero(tmp.8, if_end.9)
+    Return(y.3)
+  if_end.9:
+    Return(0)
+```
+
+**优化**（`-O1`）：常量折叠 `3*4→12`、`2+12→14`；`add` 是小函数被**内联**，
+`add(14,5)` 成 `14+5=19`；于是 `19>20` 恒假，`return y` 分支成**不可达代码**被删。
+开 `--ssa` 还能在 `.debug.ssa.tacky` 看到 SCCP 把 `x.2.0 = 14` 直接证成常量。
+
+**最终汇编**（`-O1 -S`）：整个 `main` 只剩返回 0——
+
+```asm
+main:
+    pushq %rbp
+    movq %rsp, %rbp
+    movl $0, %eax        # 返回值 0
+    movq %rbp, %rsp
+    popq %rbp
+    ret
+```
+
+（`add` 仍保留为独立函数：它是全局符号，别的翻译单元可能调用。）
+
+一个带算术、函数调用、分支的程序最后只剩 `return 0`——这就是整条流水线协同的威力。
+建议亲手跑 `dune exec bin/main.exe -- -O1 -S -d ex.c`，对照各阶段 dump 看它怎么变。
 
 下面逐阶段展开。
 
@@ -322,7 +384,8 @@ TACKY 指令（`tacky.ml`）：
 
 ```
 fold_constants → simplify_algebra → propagate_copies → eliminate_redundant
-→ rotate_loops → thread_jumps → eliminate_unreachable → eliminate_dead_stores
+→ rotate_loops → hoist_loop_invariants → reduce_induction_variables
+→ thread_jumps → eliminate_unreachable → eliminate_dead_stores
 ```
 
 `optimize_program` 先在程序级做**函数内联**，再对每个函数做**聚合标量化**，然后跑 `optimize_body`。
@@ -386,8 +449,11 @@ fold_constants → simplify_algebra → propagate_copies → eliminate_redundant
 
 ### 5.9 函数内联 inline_functions（程序级）
 
-把“小的、直接调用的”函数体展开到调用点，省掉调用开销，并暴露更多跨函数优化机会。
-有递归深度上限和全局增长预算，防止代码爆炸。聚合参数/返回值的拷贝展开后会被标量化清理。
+把“小的、直接调用的”函数体（≤50 条指令）展开到调用点，省掉调用开销，并暴露更多跨函数
+优化机会。有递归深度上限（3）和全局增长预算（200），防止代码爆炸。**递归函数不内联**：
+先建调用图求传递闭包，能到达自身的函数（直接/互递归）跳过——内联递归 callee 消不掉调用
+（递归还在），却把函数体沿展开树成倍复制，纯代码膨胀（fib 曾因此从 ~50 条涨到 309 条）。
+聚合参数/返回值的拷贝展开后会被标量化清理。
 
 ### 5.10 聚合标量化 scalar_replace_aggregates（SRA）
 
@@ -395,9 +461,175 @@ fold_constants → simplify_algebra → propagate_copies → eliminate_redundant
 如果只按常量偏移访问，就把它**拆成每个成员一个标量伪变量**。
 于是“整块拷贝”变成“逐成员拷贝”，再被传播/CSE/死 store 清理掉——这是让聚合内联真正划算的关键。
 
+### 5.11 控制流分析基础设施 cfg（支配树 / 自然循环）
+
+**文件**：`lib/cfg.ml`（纯分析，不改指令，`-O1` 之外也可单独调用）
+
+前面的 pass 各自在函数内部重建 CFG（`label_idx/succ/preds`）。`Cfg.build` 把这层抽成
+共享地基，并在其上算出两个关键结构：
+
+- **基本块**：在 `Label` 处和跳转/返回指令之后切分；块 0 是入口（即使没有标签）。
+- **支配树**：a 支配 b 指“从入口到 b 的每条路径都经过 a”。用 Cooper–Harvey–Kennedy
+  迭代算法：按逆后序处理，每个块的直接支配者取各前驱的“最近公共支配祖先”——
+  两根手指沿 idom 链向上走到汇合。和传播一样的不动点框架，只是 meet 换成了“求 LCA”。
+- **回边与自然循环**：n→h 且 h 支配 n 就是一条回边；自然循环 = h + 所有“不经过 h
+  就能到 n”的节点（从 n 沿前驱反向走，遇到 h 停）。同 header 的循环合并。由此得到
+  循环嵌套森林、每个块的循环深度、以及 preheader（循环外唯一前驱、且其后继只有 header
+  ——外提不变量的安全落点；没有时 LICM 需要自己造一个）。
+
+`-d` 调试开关会写出 `<文件>.debug.cfg`：每个块的后继/前驱/idom/深度、回边、
+每个循环的 header/成员/父循环/preheader。
+
+这是循环优化的前置：LICM、归纳变量强度削减、循环展开，以及寄存器分配的循环加权
+spill cost，都要读这份分析。
+
+### 5.12 循环不变量外提 hoist_loop_invariants（LICM）
+
+**文件**：`lib/tacky_opt.ml`（读 `Cfg` 的循环/支配信息）
+
+把“每次迭代值都一样”的计算挪到循环的 **preheader**，只算一次。例如
+`for (i = 0; i < n * m; i++)` 里的 `n * m` 每轮都算，外提后只在进循环前算一次。
+
+一条指令能被外提，必须**同时**满足（都偏保守）：
+- **纯**：算术/取址/转换/拷贝；或者是 `Load` 且循环内没有任何 `Store`/`FunCall`
+  （否则可能被别名改写）。
+- **操作数不变**：常量；或“循环内无定义”的变量（且不能被指针/调用改写）；
+  或“循环内每个定义都被外提且支配该使用”的变量。
+- **支配所有循环出口**：保证只要循环执行它就执行（不做投机外提）。
+- **目的变量在循环内只有这一个定义**、结果不被循环外读取、且每个循环内使用都被
+  该定义支配。这三条一起保证：把它提前（哪怕提到一个零次循环之前）不会改变任何
+  可观察的值，也不会把“每轮重置”（如内层循环的归纳变量初始化）错误地提出外层。
+
+循环按**从内到外**处理；缺 preheader 时先造一个（`Label lp; Jump header`，把循环外
+前驱都改指向它）——但**只有确实有东西可外提时才造**，否则会被后续 pass 清掉又重建，
+造成不动点振荡。
+
+> **学习提示**：LICM 的难点不在“找不变量”，而在**安全性**——保证执行、副作用、
+> 别名、循环携带依赖。上面每一条条件都对应一类会算错的反例；写优化时先想清楚
+> “什么情况下挪动会改变行为”，再写变换。
+
+### 5.13 归纳变量强度削减 reduce_induction_variables
+
+**文件**：`lib/tacky_opt.ml`（读 `Cfg` 的循环/支配信息）
+
+把“每轮做一次乘法”的数组寻址 `a[i]` 换成“每轮做一次加法”的指针递增。
+对基本归纳变量 `i`（循环内唯一定义、`i = i + 常量步长`）和不变基址 `base`：
+
+```
+preheader:  p = base + i0*scale      （i0 是进循环时 i 的初值）
+loop:       a[i] 的地址  ->  copy p
+latch:      p = p + 步长*scale
+```
+
+于是 `AddPtr(base, i, scale)`（后端发 `lea (base, i, scale)`，含乘法）变成 `copy p`，
+每轮只在回边块（latch）末尾 `p += 步长*scale`。索引 `lea`/乘法消失，换成一条 `addq $stride`。
+
+保守条件：
+- **单回边**：增量放在唯一回边块末尾，保证每轮恰好执行一次、且在所有使用之后。
+- **基本 IV**：`i` 循环内只有一个定义，且该更新（`i=i+c`，或 `i++` 拆成的
+  `t=i+c; i=t`）就在 latch 里。
+- **基址不变**：循环外定义的指针，或循环内唯一的 `AddrOf`（地址恒定）。
+- **索引跟踪 i**：`AddPtr` 的下标是 `i` 本身，或 `i` 经一次符号/零扩展、截断、拷贝
+  得到的临时量（tacky_gen 会把 int 下标扩展成 long）。
+- 候选 `AddPtr` 必须在更新之前读取 `i`（与 p 的当前值同步）。
+
+指针初值用 `base + i0*scale` 而非 `base`，所以**递减循环 / 非零起点**
+（`for(i=7;i>=2;i--)`）也正确。每个不同的 (基址, scale) 组生成一个派生指针。
+
+> **学习提示**：这是“用加法替代乘法”的经典强度削减。难点同样在同步——派生指针
+> 必须和归纳变量每轮保持一致：增量放在 latch 末尾、初值取进循环时的真实地址。
+> 漏掉初值（只设 p=base）会在非零起点时算错；增量放错位置会在循环携带使用时算错。
+
+### 5.14 SSA 构造与销毁 ssa（`--ssa`）
+
+**文件**：`lib/ssa.ml`；支配 frontier 来自 `Cfg.dominance_frontiers`
+
+**SSA（静态单赋值）**：每个变量只被赋值一次；控制流汇合处用 **phi 节点**选取
+“从哪个前驱来就用哪个值”。这是 LLVM/GCC 的骨架——变量版本唯一，定义-使用关系
+显式，传播/死代码消除/值编号都变得稀疏而简单。
+
+**构造 `Ssa.construct`**（Cytron 算法）：
+1. 给每个块补标签，入口为每个参数加 `p = p` 连接拷贝（让入参有第一个版本）。
+2. **phi 放置（pruned SSA）**：对每个变量的定义块集合，沿**支配 frontier** 迭代放 phi
+   （phi 本身也是定义，继续扩散），但**只在该变量 live-in 的块放**（先做一遍后向活跃性
+   数据流）。`Cfg.dominance_frontiers` 用支配树自底向上算出。不剪枝的话，循环内每次
+   重定义的临时量也会被放 phi，其 preheader 源是未定义值，出 SSA 后变成 DSE 清不掉的
+   死拷贝环，徒增寄存器压力（array kernel 曾因此回退）。
+3. **重命名**：按支配树先序遍历，每个变量维护一个版本栈；定义压栈新版本，
+   使用取栈顶，后继 phi 的对应前驱源用当前栈顶。取址/静态变量不进 SSA（留在内存）。
+
+**销毁 `Ssa.destroy`**（出 SSA）：
+1. **分裂临界边**（多后继→多前驱的边）：插入中间块，使每个 phi 拷贝落在
+   “唯一后继就是 phi 块”的前驱里。跳转目标边把新块追加到末尾（不打乱 fallthrough），
+   fallthrough 边把新块插在前驱之后。
+2. **phi 降级**：每个 phi 源 `v from L` 变成前驱 L 末尾的 `copy v → dst`；
+   同一前驱的多个拷贝是**并行拷贝**，用临时量打破环（正确处理 swap）。
+
+`--ssa` 在优化前做 construct→**SCCP**→**GVN**→destroy 往返；`--ssa -d` 导出 `.debug.ssa.tacky`
+（能看到 phi 与 SCCP 折叠后的常量）。差分测试 `ssa_roundtrip` 对全部程序验证往返语义不变。
+
+> **学习提示**：SSA 的精髓是“支配 frontier 决定 phi 放哪、支配树先序决定怎么重命名”。
+> 出 SSA 的坑在临界边和并行拷贝（swap）——这两处是往返正确性的关键。construct 与
+> destroy 之间现已接入 SCCP（见 5.15）与 GVN（见 5.16），SSA 的收益已落地。
+
 > **学习提示**：数据流分析（传播/CSE/活跃性）是优化的核心思想。
 > 抓住一个统一框架：“定义集合/映射 → 沿控制流转移 → 汇合处 meet（交/并）→ 迭代到不动点”。
 > 前向 must 用交集，后向活跃性用并集。理解这一个框架，半数优化就通了。
+
+### 5.15 稀疏条件常量传播 sccp（`--ssa`）
+
+**文件**：`lib/sccp.ml`；在 `Ssa.construct` 与 `Ssa.destroy` 之间运行（仅 `--ssa`）。
+
+**SCCP（Wegman–Zadeck）**：在 SSA 上同时做**常量传播**与**条件可达性**分析。
+比管线的 must-analysis 传播更强：它能证明“某分支恒不执行”，从而沿真正可达的路径
+传播常量，并折叠汇合处取值相同的 phi。
+
+**格（lattice）**：`Unknown`（顶，乐观未定）→ `Const c` → `Overdefined`（底，非常量）。
+meet：`Unknown ∧ x = x`；`Const a ∧ Const b = Const a`（a=b）否则 `Overdefined`；
+`Overdefined ∧ _ = Overdefined`。
+
+**算法**（指令工作表 + 块工作表）：
+1. 建 CFG，记录每条指令所属块、每个变量的使用点；入参等“无定义的使用”置 `Overdefined`。
+2. 从入口块出发标记**可执行块**；`mark_edge` 把前驱加入后继的“可执行前驱集”，
+   首次可达的块入队其全部指令。
+3. 求值指令：phi 只对**可执行前驱**的源做 meet；Copy/Unary/Binary/转换按格折叠
+   （复用 `Const_eval`，操作数先归一到公共类型）；Load/AddrOf/AddPtr/FunCall 置
+   `Overdefined`；条件跳转按条件格值决定走哪条边（常量只走一条，`Overdefined` 两条都走）。
+4. 值变化则把使用点重新入队，迭代到不动点。
+5. **重写**：被证明为常量的**纯指令**定义改写成 `copy 常量 → dst`；副作用指令
+   （Store/FunCall/Load）不动。死分支留给销毁后的 `eliminate_unreachable` 清理。
+
+**两个正确性要点**：格值按**变量自身类型**归一（`int -1` 赋给 `unsigned` 要变成
+4294967295，否则零扩展会算错）；取址/静态变量是内存，可能被指针 store 改写，
+一律 `Overdefined`，绝不折叠。
+
+> **学习提示**：SCCP 的关键是“乐观初始化 + 条件可达性”——先假设都未定（Unknown），
+> 只沿可达边传播，遇到矛盾才降为 Overdefined。这比悲观的 must-analysis 更能抓住
+> “死分支里的常量”。phi 折叠（两臂同值）正是 SSA 相对普通管线的增量收益。
+
+### 5.16 全局值编号 gvn（`--ssa`）
+
+**文件**：`lib/gvn.ml`；接在 SCCP 之后、`Ssa.destroy` 之前（仅 `--ssa`）。
+
+**GVN（全局值编号）**：给每个计算赋一个**值编号**，键是「运算符 + 操作数的值编号」。
+两个表达式键相同就算出同一个值，把后一个改写成前一个结果的拷贝。相比管线的语法
+CSE（`eliminate_redundant` 按操作数名字精确匹配），GVN 强在两点：
+- **跨拷贝/跨块**：`Copy` 让 dst 继承 src 的编号，常量按「归一化位 + 类型」内联，
+  于是 `t1=a+b; t2=t1; t3=t2+b` 里的冗余也能识别，且不限于同一基本块。
+- **交换律归一**：`Add/Multiply/BitAnd/BitOr/BitXor/Equal/NotEqual` 的两个操作数
+  编号排序后再做键，`a+b` 与 `b+a` 命中同一编号。
+
+**可用性靠支配树作用域**：按支配树先序遍历，维护一张「表达式 → 定义临时量」表，
+进入块时记录、离开块时撤销本块新增的条目。命中项必然**支配**当前点——在 SSA 上
+意味着它在每条到达这里的路径上都取同一个值，拷贝才合法。兄弟子树互不可见。
+
+**不编号的指令**：`Load`/`FunCall`/`Phi` 的结果给唯一不透明编号（内存/调用/汇合
+值不可跨点复用）；`AddrOf`/`AddPtr` 是纯运算可编号（`AddPtr` 的键含 pointee 尺寸
+`scale`）。被改写成拷贝的冗余计算，销毁后由传播 + 死代码消除清掉。
+
+> **学习提示**：GVN 的精髓是「值编号把语法相等升级成语义相等」，而支配树作用域
+> 保证复用的定义在当前点一定可用。SSA + 支配树是它稀疏又正确的根基；SCCP 先把
+> 常量折叠掉，GVN 再吃掉剩下的跨块/交换律冗余，两者互补。
 
 ---
 
@@ -429,8 +661,11 @@ codegen 把每条 TACKY 指令翻译成若干条汇编 IR 指令，伪寄存器�
 
 ### 两个漂亮的后端优化
 
-- **magic 除法**：除以/模一个**常量**时，不用慢的 `idiv`，改用“乘一个魔数取高位 + 移位 + 修正”
-  序列（`MulHigh/UMulHigh`）。带符号/无符号、2 的幂各有专门处理。魔数每个函数只物化一次
+- **magic 除法**：除以/模一个**常量**时，不用慢的 `idiv`，改用“乘魔数取高位 + 移位 + 修正”
+  序列（`MulHigh/UMulHigh`，算法出自 Hacker’s Delight / libdivide）。带符号：`q = mulhs(n, M)`，
+  按 M/d 的符号决定是否加回 n，再算术右移 s 位，最后 `q -= q>>(w-1)` 把向负无穷取整修正成向零取整；
+  无符号：可能带预移位（d 含 2 的因子）、后移位，以及“饱和 +1”修正（算 n+1、检测溢出再减回）。
+  2 的幂直接走移位/掩码（在 `simplify_algebra` 就处理了）。魔数每个函数只物化一次
   （放进一个伪寄存器，由分配器尽量留在寄存器里）。
 - **lea 寻址**：指针算术 scale 为 1/2/4/8 时合成一条带缩放的 `lea`；
   乘 3/5/9 用一条 `lea` 代替 `imul`。`AddPtr` 常量偏移降级成普通加法，再由 peephole 折进 `lea`。
@@ -458,7 +693,9 @@ codegen 把每条 TACKY 指令翻译成若干条汇编 IR 指令，伪寄存器�
    - simplify：度数 < k 的节点压栈（它总能着色）；
    - 度数 ≥ k 的节点**乐观**压栈（寄望邻居用不满 k 种颜色）；
    - select：逆序弹栈上色；若邻居真用满了 k 色，则该节点**溢出**（留给 Replace_pseudos 上栈）。
-   溢出代价用“使用/定义频率”估计，优先溢出便宜的。
+   溢出代价用“使用/定义频率 × 10^循环深度”估计：`loop_depths` 在汇编层复用
+   Cfg 的支配树/自然循环算法算出每个块的循环嵌套深度，于是热循环里的值代价高、
+   尽量留寄存器，冷代码里的变量优先溢出。
 5. **重写**：把着色成功的伪寄存器换成硬件寄存器，合并的用并查集统一名字。
 
 ### 寄存器约定
@@ -499,7 +736,9 @@ x86 有很多“不能这么写”的约束，这里统一修正：
   32→64 零扩展利用“写 32 位寄存器自动清零高 32 位”的特性直接用 mov。
 - `Idiv/Div` 前补 `Cdq`（符号扩展 AX→DX:AX）；除数不能是立即数等。
 - 跳转条件码、`SetCC` 目的必须字节寄存器等细节。
-- `layout_frame_program`：把 `AllocateStack` 改成真实帧大小，保证 16 对齐。
+- `layout_frame_program`（**在 peephole 之后**跑，因为窥孔可能删掉某个被调用者寄存器的最后一次使用）：
+  把局部变量栈槽整体下移 `8×被调用者寄存器数`（给 push 保存区让位），帧大小取 `round_up_16(局部字节)`，
+  若被调用者寄存器个数为奇数再 +8 补偿对齐，最后把 `AllocateStack` 改成真实帧大小。
 
 ### 8.3 Peephole（窥孔优化）
 
@@ -541,7 +780,8 @@ type t = {
 ```
 
 - 每个翻译单元 `Context.create ()` 新建一份，**沿流水线显式传递**给每个 pass。
-- 没有任何全局编译状态 → 编译彼此隔离，**可以在同一进程并发跑多个编译**，各用不同选项。
+- 编译状态几乎全在显式 Context 里 → 编译彼此隔离，同一进程可**顺序**跑多个互不干扰的编译，各用不同选项。
+  唯一例外：parser 的 typedef/tag 环境是模块级全局，但每次 parse 前 `reset_env` 重置——顺序重入安全，**并发** parse 会竞争。
 - 表类型定义在各自模块（`Types.tables`/`Symbols.tables`），`Context` 在其上组合，避免模块循环依赖。
 - 选项 `Settings.t` 是记录而非全局 ref；`main` 每次调用构建一份传进去。
 
@@ -598,7 +838,11 @@ type t = {
    再读传播/CSE/活跃性（数据流框架）；对比 `-O0`/`-O1` 的 TACKY 差异。
 6. **后端**（`codegen/regalloc/fixup/peephole/emit`）：用 `-S -d` 看 `.s` 和干涉图 DOT；
    用 `--no-regalloc` 对比全栈版本。
-7. **测试**：给你加的每个功能写一个差分程序 + 一个单元测试。
+7. **SSA 与高级优化**（`ssa/sccp/gvn.ml`）：用 `--ssa -d` 看 `.debug.ssa.tacky` 里的 phi
+   与 SCCP 折叠；理解 pruned SSA、SCCP 的格、GVN 的值编号（§5.14–5.16）。
+8. **基准测试**（`bench/bench.ml`）：跑 `dune exec bench/bench.exe`，看各优化的加速比；
+   给你加的优化跑一次，确认指令数/时间真降（§13）。
+9. **测试**：给你加的每个功能写一个差分程序 + 一个单元测试。
 
 常用命令：
 
@@ -608,10 +852,40 @@ dune runtest               # 跑全部测试
 dune exec bin/main.exe -- --tacky -d foo.c   # 看 TACKY
 dune exec bin/main.exe -- -S -d foo.c        # 看汇编 + 调试 dump
 dune exec bin/main.exe -- -O1 foo.c -o foo   # 优化编译
+dune exec bench/bench.exe -- 5             # 基准测试（5 次取最优）
+dune exec bin/main.exe -- --ssa -O1 -d foo.c  # 看 SSA + SCCP + GVN
 ```
 
 调试 dump（`-d`）会产出：AST 打印、`foo.debug.tacky`、分配前/后 `.s`、干涉图 `.dot`。
 这些是理解每一阶段“输入→输出”的最佳材料。
+
+---
+
+## 13. 基准测试：用测量驱动优化
+
+**文件**：`bench/bench.ml`（`dune exec bench/bench.exe -- [trials]`，默认 5）
+
+优化不能凭感觉。这个独立工具把几个代表性 kernel（紧循环、递归、分支密集、数组、嵌套循环）
+在 `O0/regs`、`O1/regs`、`O1/ssa`、`gcc -O2` 四种模式下编译，**先对 gcc 校验正确性**
+（kernel 返回校验和字节，退出码即校验），再报告两个指标：
+
+- **asm-insns**：emitted 汇编的静态指令数——确定性信号，不受计时噪声影响；
+- **best-ms**：best-of-N 墙钟运行时间，及相对 `O0/regs` 的加速比。
+
+它立刻揭示了两个“想当然更快、实际更慢”的回退，并驱动了修复：
+
+| 现象 | 根因 | 修复 |
+|---|---|---|
+| array 开 SSA 反而慢（指令 73→128） | SSA 给循环局部临时量也放 phi，出 SSA 后形成 DSE 清不掉的死拷贝环 → 大量 spill | phi 放置加活跃性剪枝（pruned SSA，§5.14） |
+| fib 开 O1 代码爆炸（指令 49→309） | 递归函数被内联，函数体沿展开树成倍复制，调用却消不掉 | 内联加递归守卫（§5.9） |
+
+**方法论**：先测量建立基线 → 发现回退 → 对比 dump 定位根因 → 修复 → 复测确认。
+每加一个优化都跑一次 bench，看指令数和 ms 是否真降——这是把“我实现了 X”升级成
+“我懂 X 何时划算”的关键。kernel 都是无 prelude、返回校验和的小程序，汇编里只有被测代码。
+要探查某个 pass，往 `bench/bench.ml` 加一个针对性 kernel 即可。
+
+> **学习提示**：优化最容易犯的错是“以为更快”。没有测量，GVN/SCCP 看起来都很美，
+> 但 array 的回退说明 SSA 不是万能赢。让数字说话，是这门手艺里最值钱的习惯。
 
 ---
 
@@ -641,8 +915,10 @@ dune exec bin/main.exe -- -O1 foo.c -o foo   # 优化编译
 柔性数组成员、`_Generic`、预处理（交给 gcc）等。
 
 **优化**（`-O1`）：常量折叠、代数化简/强度削减、冗余转换消除、跨块拷贝/常量传播、
-CSE/冗余加载消除/store-to-load 转发、函数内联、聚合标量化、循环旋转、跳转线程、
-不可达消除、死 store 消除；后端 magic 除法、lea 寻址、窥孔优化、图着色寄存器分配。
+CSE/冗余加载消除/store-to-load 转发、函数内联（带递归守卫）、聚合标量化、循环旋转、
+循环不变量外提（LICM）、归纳变量强度削减、跳转线程、不可达消除、死 store 消除。
+`--ssa` 另开 SSA 往返 + 稀疏条件常量传播（SCCP）+ 全局值编号（GVN）。
+后端：magic 除法、lea 寻址、窥孔优化、图着色寄存器分配（循环加权 spill）。
 
 ---
 

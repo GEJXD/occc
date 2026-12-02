@@ -19,6 +19,7 @@ type t = {
   debug : bool;
   opt_level : int; (* 0 = none, 1 = TACKY optimizations *)
   regalloc : bool; (* false = keep every value on the stack *)
+  ssa : bool; (* true = construct SSA, then lower it before optimizing *)
 }
 
 val default : t

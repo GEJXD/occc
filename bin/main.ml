@@ -16,7 +16,7 @@ let error msg =
   prerr_endline ("occc: error: " ^ msg);
   exit 1
 
-let do_compile target debug opt_level no_regalloc stage output files =
+let do_compile target debug opt_level no_regalloc ssa stage output files =
   if opt_level < 0 || opt_level > 1 then
     failwith
       (Printf.sprintf "unsupported optimization level %d (expected 0 or 1)"
@@ -25,12 +25,12 @@ let do_compile target debug opt_level no_regalloc stage output files =
     match target with Some t -> t | None -> Lazy.force current_platform
   in
   let settings =
-    { Settings.platform = target; debug; opt_level; regalloc = not no_regalloc }
+    { Settings.platform = target; debug; opt_level; regalloc = not no_regalloc; ssa }
   in
   Driver.compile_files ~settings stage output files
 
-let driver target debug opt_level no_regalloc stage output files =
-  try do_compile target debug opt_level no_regalloc stage output files with
+let driver target debug opt_level no_regalloc ssa stage output files =
+  try do_compile target debug opt_level no_regalloc ssa stage output files with
   | Lexer.LexError msg -> error msg
   | Parser.ParserError msg -> error msg
   | Types.Incomplete_type msg -> error msg
@@ -68,7 +68,7 @@ let target =
 
 let debug =
   let doc =
-    "Write debug dumps: AST, TACKY, pre/post-register-allocation assembly and \
+    "Write debug dumps: AST, TACKY, CFG (blocks/dominators/loops), pre/post-register-allocation assembly and \
      interference-graph DOT files."
   in
   Arg.(value & flag & info [ "d" ] ~doc)
@@ -80,6 +80,10 @@ let opt_level =
 let no_regalloc =
   let doc = "Disable register allocation (keep every value on the stack)." in
   Arg.(value & flag & info [ "no-regalloc" ] ~doc)
+
+let ssa =
+  let doc = "Construct SSA form (phi nodes), then lower it before optimizing." in
+  Arg.(value & flag & info [ "ssa" ] ~doc)
 
 let output =
   let doc = "Place the output into $(docv)." in
@@ -93,8 +97,8 @@ let cmd =
   let info = Cmd.info "occc" ~doc ~version:"0.2.0" in
   Cmd.v info
     Term.(
-      const driver $ target $ debug $ opt_level $ no_regalloc $ stage $ output
-      $ src_files)
+      const driver $ target $ debug $ opt_level $ no_regalloc $ ssa $ stage
+      $ output $ src_files)
 
 let main () = exit (Cmd.eval cmd)
 let () = main ()

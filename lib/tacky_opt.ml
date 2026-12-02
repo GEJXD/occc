@@ -410,6 +410,7 @@ let propagate_copies (ctx : Context.t) body =
       | JumpIfNotZero (v, l) -> (m, JumpIfNotZero (lookup m v, l))
       | Jump l -> (m, Jump l)
       | Label l -> (m, Label l)
+      | Phi { dst; _ } -> (kill m dst, instr)
     in
     let in_maps = Array.make n StringMap.empty in
     let out_maps = Array.make n StringMap.empty in
@@ -652,6 +653,8 @@ let eliminate_dead_stores (ctx : Context.t) body =
           (val_vars f @ List.concat_map val_vars args, val_vars dst)
       | JumpIfZero (v, _) | JumpIfNotZero (v, _) -> (val_vars v, [])
       | Jump _ | Label _ -> ([], [])
+      | Phi { dst; sources } ->
+          (List.concat_map (fun (_, v) -> val_vars v) sources, val_vars dst)
     in
     let succ i =
       let fallthrough = if i + 1 < n then [ i + 1 ] else [] in
@@ -863,6 +866,7 @@ let eliminate_redundant (ctx : Context.t) body =
               | None -> (kill m (Var d), i))
           | _ -> (m, i))
       | Return _ | Jump _ | JumpIfZero _ | JumpIfNotZero _ | Label _ -> (m, instr)
+      | Phi { dst; _ } -> (kill m dst, instr)
     in
     let in_maps = Array.make n ExprMap.empty in
     let out_maps = Array.make n ExprMap.empty in
@@ -882,6 +886,528 @@ let eliminate_redundant (ctx : Context.t) body =
     done;
     Array.mapi (fun i instr -> snd (transfer in_maps.(i) instr)) arr
     |> Array.to_list
+
+
+(* ---- Loop-invariant code motion (LICM) ----
+   Hoist computations whose value is identical on every iteration into the
+   loop's preheader, so they run once instead of per-iteration. Soundness
+   rests on conservative conditions checked per instruction:
+   - it is pure (arithmetic / address / conversion / copy), or a load when
+     the loop contains no store or call that could alias it;
+   - its operands are invariant: constants, variables with no in-loop
+     definition (and not writable through a pointer or call), or variables
+     whose every in-loop definition is itself hoisted and dominates the use;
+   - its block dominates every loop exit, so it runs whenever the loop does;
+   - it is the destination's only in-loop definition, the result is not read
+     outside the loop, and every in-loop use is dominated by the definition,
+     so moving it earlier — even ahead of a zero-iteration loop — cannot
+     change any observed value, and never removes a per-iteration reset.
+   Loops are processed innermost-first; a missing preheader is created. *)
+
+let licm_val_vars = function Var x -> [ x ] | Constant _ -> []
+
+let licm_reads = function
+  | Return o -> Option.fold ~none:[] ~some:licm_val_vars o
+  | Unary { src; _ } | Copy { src; _ } | SignExtend { src; _ }
+  | ZeroExtend { src; _ } | Truncate { src; _ } | Load { src; _ } ->
+      licm_val_vars src
+  | Binary { src1; src2; _ } -> licm_val_vars src1 @ licm_val_vars src2
+  | AddrOf { src; _ } -> [ src ]
+  | Store { src; dst } -> licm_val_vars src @ licm_val_vars dst
+  | AddPtr { ptr; index; _ } -> licm_val_vars ptr @ licm_val_vars index
+  | FunCall { f; args; _ } -> licm_val_vars f @ List.concat_map licm_val_vars args
+  | JumpIfZero (x, _) | JumpIfNotZero (x, _) -> licm_val_vars x
+  | Jump _ | Label _ -> []
+  | Phi { sources; _ } -> List.concat_map (fun (_, v) -> licm_val_vars v) sources
+
+let licm_operands = function
+  | Copy { src; _ } | Unary { src; _ } | SignExtend { src; _ }
+  | ZeroExtend { src; _ } | Truncate { src; _ } | Load { src; _ } ->
+      [ src ]
+  | Binary { src1; src2; _ } -> [ src1; src2 ]
+  | AddPtr { ptr; index; _ } -> [ ptr; index ]
+  | _ -> []
+
+let licm_pure_kind = function
+  | Copy _ | Unary _ | Binary _ | AddPtr _ | AddrOf _ | SignExtend _
+  | ZeroExtend _ | Truncate _ ->
+      true
+  | _ -> false
+
+let licm_is_terminator = function
+  | Jump _ | JumpIfZero _ | JumpIfNotZero _ | Return _ -> true
+  | _ -> false
+
+(* Insert [hoisted] before instruction [ins_idx], dropping the instructions
+   marked in [hoistable] from their original positions. *)
+let licm_insert arr hoistable hoisted ins_idx =
+  let n = Array.length arr in
+  let out = ref [] in
+  for i = 0 to n - 1 do
+    if i = ins_idx then out := List.rev_append hoisted !out;
+    if not hoistable.(i) then out := arr.(i) :: !out
+  done;
+  if ins_idx >= n then out := List.rev_append hoisted !out;
+  List.rev !out
+
+(* Give a labelled header a dedicated preheader: a new block
+   [Label lp; Jump hl] before the header, with every outside predecessor
+   retargeted to it. Returns the rewritten body, or None when not possible. *)
+let licm_make_preheader (ctx : Context.t) (cfg : Cfg.t) (l : Cfg.loop) =
+  let header = l.header in
+    match cfg.blocks.(header).label with
+    | None -> None
+    | Some hl ->
+        let lp = Unique_ids.make_label ctx.ids "licm_pre" in
+        let loop_set = IntSet.of_list l.blocks in
+        let outside_preds =
+          IntSet.of_list
+            (List.filter
+               (fun p -> not (IntSet.mem p loop_set))
+               cfg.blocks.(header).preds)
+        in
+        let arr = cfg.instrs in
+        let out = ref [] in
+        Array.iter
+          (fun (b : Cfg.block) ->
+            if b.id = header then begin
+              out := Label lp :: !out;
+              out := Jump hl :: !out
+            end;
+            let redirect = IntSet.mem b.id outside_preds in
+            for i = b.start to b.start + b.len - 1 do
+              let instr =
+                if redirect then
+                  match arr.(i) with
+                  | Jump l' when l' = hl -> Jump lp
+                  | JumpIfZero (v, l') when l' = hl -> JumpIfZero (v, lp)
+                  | JumpIfNotZero (v, l') when l' = hl -> JumpIfNotZero (v, lp)
+                  | x -> x
+                else arr.(i)
+              in
+              out := instr :: !out
+            done;
+            if redirect && b.id + 1 = header
+               && not (licm_is_terminator arr.(b.start + b.len - 1))
+            then out := Jump lp :: !out)
+          cfg.blocks;
+        Some (List.rev !out)
+
+(* Try to hoist from one loop. Returns a rewritten body when a preheader was
+   created or invariant instructions were moved, else None. *)
+let licm_hoist_loop (ctx : Context.t) (cfg : Cfg.t) block_of (l : Cfg.loop) =
+  let arr = cfg.instrs in
+  let n = Array.length arr in
+  let loop_set = IntSet.of_list l.blocks in
+      let loop_indices =
+        List.filter (fun i -> IntSet.mem block_of.(i) loop_set) (List.init n Fun.id)
+      in
+      let exits =
+        List.filter
+          (fun b ->
+            List.exists (fun s -> not (IntSet.mem s loop_set)) cfg.blocks.(b).succs)
+          l.blocks
+      in
+      let dominates_exits b = List.for_all (Cfg.dominates cfg b) exits in
+      let has_mem_write =
+        List.exists
+          (fun i -> match arr.(i) with Store _ | FunCall _ -> true | _ -> false)
+          loop_indices
+      in
+      let outside_reads =
+        List.fold_left
+          (fun acc i ->
+            if IntSet.mem block_of.(i) loop_set then acc
+            else List.fold_left (fun s x -> StringSet.add x s) acc (licm_reads arr.(i)))
+          StringSet.empty (List.init n Fun.id)
+      in
+      let defs_of = Hashtbl.create 16 in
+      let uses_of = Hashtbl.create 16 in
+      let add tbl k v =
+        Hashtbl.replace tbl k (v :: (try Hashtbl.find tbl k with Not_found -> []))
+      in
+      List.iter
+        (fun i ->
+          (match dst_of_instr arr.(i) with
+          | Some (Var d) -> add defs_of d i
+          | _ -> ());
+          List.iter (fun x -> add uses_of x i) (licm_reads arr.(i)))
+        loop_indices;
+      let def_dominates d i =
+        let bd = block_of.(d) and bi = block_of.(i) in
+        if bd = bi then d < i else Cfg.dominates cfg bd bi
+      in
+      let hoistable = Array.make n false in
+      let changed = ref true in
+      while !changed do
+        changed := false;
+        List.iter
+          (fun i ->
+            let kind_ok =
+              licm_pure_kind arr.(i)
+              || (match arr.(i) with Load _ -> not has_mem_write | _ -> false)
+            in
+            if (not hoistable.(i)) && kind_ok && dominates_exits block_of.(i) then begin
+              let operands_ok =
+                List.for_all
+                  (function
+                    | Constant _ -> true
+                    | Var s -> (
+                        match Hashtbl.find_opt defs_of s with
+                        | None -> not (has_mem_write && is_mutable_var ctx s)
+                        | Some ds ->
+                            List.for_all
+                              (fun d -> hoistable.(d) && def_dominates d i)
+                              ds))
+                  (licm_operands arr.(i))
+              in
+              let dst_ok =
+                match dst_of_instr arr.(i) with
+                | Some (Var x) ->
+                    (* the destination must have exactly one in-loop
+                       definition: hoisting a reset (e.g. an inner loop's
+                       induction-variable init) out of an outer loop would
+                       stop it running once per outer iteration *)
+                    (match Hashtbl.find_opt defs_of x with
+                    | Some [ _ ] -> true
+                    | _ -> false)
+                    && not (StringSet.mem x outside_reads)
+                    && List.for_all (def_dominates i)
+                         (try Hashtbl.find uses_of x with Not_found -> [])
+                | _ -> true
+              in
+              if operands_ok && dst_ok then begin
+                hoistable.(i) <- true;
+                changed := true
+              end
+            end)
+          loop_indices
+      done;
+      let hoisted =
+        List.filter (fun i -> hoistable.(i)) loop_indices
+        |> List.map (fun i -> arr.(i))
+      in
+      if hoisted = [] then None
+      else
+        match l.preheader with
+        | None -> licm_make_preheader ctx cfg l
+        | Some pre ->
+            let pb = cfg.blocks.(pre) in
+            let last_idx = pb.start + pb.len - 1 in
+            let ins_idx =
+              if licm_is_terminator arr.(last_idx) then last_idx else last_idx + 1
+            in
+            Some (licm_insert arr hoistable hoisted ins_idx)
+
+let hoist_loop_invariants (ctx : Context.t) body =
+  let rec go body =
+    let cfg = Cfg.build body in
+    let n = Array.length cfg.instrs in
+    if n = 0 then body
+    else
+      let block_of = Array.make n 0 in
+      Array.iter
+        (fun (b : Cfg.block) ->
+          for i = b.start to b.start + b.len - 1 do
+            block_of.(i) <- b.id
+          done)
+        cfg.blocks;
+      let inner_first =
+        Array.to_list cfg.loops
+        |> List.sort (fun (a : Cfg.loop) (b : Cfg.loop) ->
+               compare cfg.depth.(b.header) cfg.depth.(a.header))
+      in
+      let result = ref None in
+      List.iter
+        (fun (l : Cfg.loop) ->
+          if !result = None then
+            match licm_hoist_loop ctx cfg block_of l with
+            | Some body' -> result := Some body'
+            | None -> ())
+        inner_first;
+      match !result with Some body' -> go body' | None -> body
+  in
+  go body
+
+(* ---- Induction-variable strength reduction ----
+   For a basic induction variable i (one in-loop definition, i = i + step with
+   a constant step) and an address a[i] computed as AddPtr(base, i, scale) with
+   a loop-invariant base, replace the per-iteration multiply with a pointer
+   that advances by step*scale once per iteration:
+     preheader:  p = base            (base materialized if it is an AddrOf)
+     loop:       a[i]  ->  copy p
+     latch:      p = p + step*scale
+   The increment sits in the single back-edge block, after every use, so p
+   tracks base + i*scale on every iteration. Conservative requirements: one
+   back edge, the update dominates every in-loop use of i, and the base is
+   invariant. Nested / multi-latch / multi-definition cases are left alone. *)
+
+let iv_update instr =
+  match instr with
+  | Binary { op = Add; src1 = Var i; src2 = Constant (step, _); dst = Var d }
+    when i = d ->
+      Some (i, step)
+  | Binary { op = Subtract; src1 = Var i; src2 = Constant (step, _); dst = Var d }
+    when i = d ->
+      Some (i, Int64.neg step)
+  | _ -> None
+
+let iv_reduce_loop (ctx : Context.t) (cfg : Cfg.t) block_of (l : Cfg.loop) =
+  let arr = cfg.instrs in
+  let n = Array.length arr in
+  let loop_set = IntSet.of_list l.blocks in
+  let loop_indices =
+    List.filter (fun i -> IntSet.mem block_of.(i) loop_set) (List.init n Fun.id)
+  in
+  (* exactly one back edge gives a single latch where the pointer advances *)
+  match l.back_edges with
+  | [ (latch, _) ] -> (
+      let has_mem_write =
+        List.exists
+          (fun i -> match arr.(i) with Store _ | FunCall _ -> true | _ -> false)
+          loop_indices
+      in
+      let defs_of = Hashtbl.create 8 in
+      let add tbl k v =
+        Hashtbl.replace tbl k (v :: (try Hashtbl.find tbl k with Not_found -> []))
+      in
+      List.iter
+        (fun i ->
+          match dst_of_instr arr.(i) with
+          | Some (Var d) -> add defs_of d i
+          | _ -> ())
+        loop_indices;
+      (* a basic IV: single in-loop definition, an add/sub of a constant, and
+         the update sits in the latch so it runs once per iteration after the
+         body's uses; the derived pointer advances there too *)
+      let single_def v =
+        match Hashtbl.find_opt defs_of v with Some [ _ ] -> true | _ -> false
+      in
+      let iv =
+        (* direct form: i = i + constant *)
+        match
+          List.find_map
+            (fun i ->
+              match iv_update arr.(i) with
+              | Some (v, step) when single_def v && block_of.(i) = latch ->
+                  Some (i, v, step)
+              | _ -> None)
+            loop_indices
+        with
+        | Some r -> Some r
+        | None ->
+            (* split form emitted for i++: t = i + constant; i = t *)
+            List.find_map
+              (fun i ->
+                match arr.(i) with
+                | Copy { src = Var t; dst = Var v }
+                  when block_of.(i) = latch && single_def v -> (
+                    match Hashtbl.find_opt defs_of t with
+                    | Some [ d ] -> (
+                        match arr.(d) with
+                        | Binary
+                            { op = Add; src1 = Var s; src2 = Constant (step, _);
+                              dst = Var t2 }
+                          when s = v && t2 = t ->
+                            Some (i, v, step)
+                        | Binary
+                            { op = Subtract; src1 = Var s; src2 = Constant (step, _);
+                              dst = Var t2 }
+                          when s = v && t2 = t ->
+                            Some (i, v, Int64.neg step)
+                        | _ -> None)
+                    | _ -> None)
+                | _ -> None)
+              loop_indices
+      in
+      match iv with
+      | None -> None
+      | Some (_upd, iv_var, step) -> (
+          let base_invariant = function
+            | Var b -> (
+                match Hashtbl.find_opt defs_of b with
+                | None -> not (has_mem_write && is_mutable_var ctx b)
+                | Some [ d ] -> (
+                    match arr.(d) with AddrOf _ -> true | _ -> false)
+                | _ -> false)
+            | Constant _ -> false
+          in
+          let index_tracks i = function
+            | Var idx ->
+                idx = iv_var
+                || List.exists
+                     (fun d ->
+                       d <> i
+                       && (let bd = block_of.(d) and bi = block_of.(i) in
+                           if bd = bi then d < i else Cfg.dominates cfg bd bi)
+                       &&
+                       match arr.(d) with
+                       | SignExtend { src = Var s; _ }
+                       | ZeroExtend { src = Var s; _ }
+                       | Truncate { src = Var s; _ }
+                       | Copy { src = Var s; _ } ->
+                           s = iv_var
+                       | _ -> false)
+                     (try Hashtbl.find defs_of idx with Not_found -> [])
+            | Constant _ -> false
+          in
+          let candidates =
+            List.filter
+              (fun i ->
+                match arr.(i) with
+                | AddPtr { ptr; index; scale = _; dst = Var _ } ->
+                    index_tracks i index && base_invariant ptr
+                    && (block_of.(i) <> latch || i < _upd)
+                | _ -> false)
+              loop_indices
+          in
+          match candidates with
+          | [] -> None
+          | _ -> (
+              match l.preheader with
+              | None -> licm_make_preheader ctx cfg l
+              | Some pre ->
+                  (* one derived pointer per distinct (base, scale) *)
+                  let groups = Hashtbl.create 4 in
+                  List.iter
+                    (fun i ->
+                      match arr.(i) with
+                      | AddPtr { ptr; index; scale; dst } ->
+                          let key = (ptr, scale) in
+                          if not (Hashtbl.mem groups key) then
+                            Hashtbl.replace groups key (index, dst)
+                      | _ -> ())
+                    candidates;
+                  let replace = Hashtbl.create 4 in
+                  let inits = ref [] in
+                  let incrs = ref [] in
+                  Hashtbl.iter
+                    (fun (base, scale) (index, dst) ->
+                      let pt = type_of_val ctx.symbols dst in
+                      let p = make_temp ctx pt in
+                      let stride = Int64.mul (Int64.of_int scale) step in
+                      (* materialize the base address outside the loop *)
+                      let base_instrs, base_val =
+                        match base with
+                        | Var b -> (
+                            match Hashtbl.find_opt defs_of b with
+                            | None -> ([], Var b)
+                            | Some [ d ] -> (
+                                match arr.(d) with
+                                | AddrOf { src; _ } ->
+                                    let a = make_temp ctx pt in
+                                    ([ AddrOf { src; dst = Var a } ], Var a)
+                                | _ -> ([], Var b))
+                            | _ -> ([], Var b))
+                        | Constant _ -> ([], base)
+                      in
+                      (* replicate the index computation at loop entry, where i
+                         holds its initial value, so p = base + i0*scale even
+                         when the induction variable does not start at zero *)
+                      let idx_instrs, idx_val =
+                        match index with
+                        | Var idx when idx = iv_var -> ([], Var iv_var)
+                        | Var idx -> (
+                            let kind =
+                              List.find_map
+                                (fun d ->
+                                  match arr.(d) with
+                                  | SignExtend { src = Var s; _ } when s = iv_var -> Some `Sign
+                                  | ZeroExtend { src = Var s; _ } when s = iv_var -> Some `Zero
+                                  | Truncate { src = Var s; _ } when s = iv_var -> Some `Trunc
+                                  | Copy { src = Var s; _ } when s = iv_var -> Some `Copy
+                                  | _ -> None)
+                                (try Hashtbl.find defs_of idx with Not_found -> [])
+                            in
+                            match kind with
+                            | Some k ->
+                                let t = make_temp ctx (type_of_val ctx.symbols (Var idx)) in
+                                let ins =
+                                  match k with
+                                  | `Sign -> SignExtend { src = Var iv_var; dst = Var t }
+                                  | `Zero -> ZeroExtend { src = Var iv_var; dst = Var t }
+                                  | `Trunc -> Truncate { src = Var iv_var; dst = Var t }
+                                  | `Copy -> Copy { src = Var iv_var; dst = Var t }
+                                in
+                                ([ ins ], Var t)
+                            | None -> ([], Var iv_var))
+                        | Constant _ -> ([], index)
+                      in
+                      let init =
+                        base_instrs @ idx_instrs
+                        @ [ AddPtr { ptr = base_val; index = idx_val; scale; dst = Var p } ]
+                      in
+                      inits := !inits @ init;
+                      incrs :=
+                        !incrs
+                        @ [ Binary
+                              { op = Add; src1 = Var p;
+                                src2 = Constant (stride, pt); dst = Var p } ];
+                      List.iter
+                        (fun i ->
+                          match arr.(i) with
+                          | AddPtr { ptr; scale = s; dst = d }
+                            when ptr = base && s = scale ->
+                              Hashtbl.replace replace i (Copy { src = Var p; dst = d })
+                          | _ -> ())
+                        candidates)
+                    groups;
+                  if Hashtbl.length replace = 0 then None
+                  else
+                    let pb = cfg.blocks.(pre) in
+                    let pre_last = pb.start + pb.len - 1 in
+                    let pre_ins =
+                      if licm_is_terminator arr.(pre_last) then pre_last
+                      else pre_last + 1
+                    in
+                    let lb = cfg.blocks.(latch) in
+                    let latch_ins = lb.start + lb.len - 1 in
+                    let inits = !inits and incrs = !incrs in
+                    let out = ref [] in
+                    for i = 0 to n - 1 do
+                      if i = pre_ins then out := List.rev_append inits !out;
+                      if i = latch_ins then out := List.rev_append incrs !out;
+                      let instr =
+                        match Hashtbl.find_opt replace i with
+                        | Some r -> r
+                        | None -> arr.(i)
+                      in
+                      out := instr :: !out
+                    done;
+                    if pre_ins >= n then out := List.rev_append inits !out;
+                    if latch_ins >= n then out := List.rev_append incrs !out;
+                    Some (List.rev !out))))
+  | _ -> None
+
+let reduce_induction_variables (ctx : Context.t) body =
+  let rec go body =
+    let cfg = Cfg.build body in
+    let n = Array.length cfg.instrs in
+    if n = 0 then body
+    else
+      let block_of = Array.make n 0 in
+      Array.iter
+        (fun (b : Cfg.block) ->
+          for i = b.start to b.start + b.len - 1 do
+            block_of.(i) <- b.id
+          done)
+        cfg.blocks;
+      let inner_first =
+        Array.to_list cfg.loops
+        |> List.sort (fun (a : Cfg.loop) (b : Cfg.loop) ->
+               compare cfg.depth.(b.header) cfg.depth.(a.header))
+      in
+      let result = ref None in
+      List.iter
+        (fun (l : Cfg.loop) ->
+          if !result = None then
+            match iv_reduce_loop ctx cfg block_of l with
+            | Some body' -> result := Some body'
+            | None -> ())
+        inner_first;
+      match !result with Some body' -> go body' | None -> body
+  in
+  go body
 
 (* ---- Fixed-point driver ---- *)
 
@@ -1129,9 +1655,49 @@ let inline_functions (ctx : Context.t) top_levels =
         | _ -> acc)
       StringMap.empty top_levels
   in
+  (* Call graph + transitive closure: a function that can reach itself is
+     recursive. Inlining a recursive callee never removes the call (the
+     recursion remains) yet multiplies its body across the expansion tree —
+     pure code growth, so skip it. *)
+  let callees =
+    StringMap.map
+      (fun (_, body) ->
+        List.fold_left
+          (fun acc ins ->
+            match ins with
+            | FunCall { f = Var n; _ } when StringMap.mem n functions ->
+                StringSet.add n acc
+            | _ -> acc)
+          StringSet.empty body)
+      functions
+  in
+  let reach = Hashtbl.create 16 in
+  StringMap.iter (fun n cs -> Hashtbl.replace reach n cs) callees;
+  let changed = ref true in
+  while !changed do
+    changed := false;
+    StringMap.iter
+      (fun n _ ->
+        let cs = Hashtbl.find reach n in
+        let expanded =
+          StringSet.fold
+            (fun c acc ->
+              StringSet.union acc
+                (try Hashtbl.find reach c with Not_found -> StringSet.empty))
+            cs cs
+        in
+        if not (StringSet.equal expanded cs) then begin
+          Hashtbl.replace reach n expanded;
+          changed := true
+        end)
+      functions
+  done;
+  let is_recursive name =
+    try StringSet.mem name (Hashtbl.find reach name) with Not_found -> false
+  in
   let inlineable name =
     match StringMap.find_opt name functions with
-    | Some (_, body) -> List.length body <= 50
+    | Some (_, body) -> not (is_recursive name) && List.length body <= 50
     | None -> false
   in
   let budget = ref 200 in
@@ -1200,6 +1766,8 @@ let inline_functions (ctx : Context.t) top_levels =
       | Label l -> Label (rename_label l)
       | FunCall { f; args; dst } ->
           FunCall { f = rv f; args = List.map rv args; dst = rv dst }
+      | Phi { dst; sources } ->
+          Phi { dst = rv dst; sources = List.map (fun (l, v) -> (rename_label l, rv v)) sources }
     in
     let cont = Unique_ids.make_label ctx.ids "inline_cont" in
     let result_tmp =
@@ -1260,6 +1828,8 @@ let optimize_body (ctx : Context.t) body =
       |> propagate_copies ctx
       |> eliminate_redundant ctx
       |> rotate_loops ctx
+      |> hoist_loop_invariants ctx
+      |> reduce_induction_variables ctx
       |> thread_jumps ctx
       |> eliminate_unreachable ctx
       |> eliminate_dead_stores ctx

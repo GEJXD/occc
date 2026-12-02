@@ -1,0 +1,11 @@
+(env
+ (dev
+  (flags
+   (:standard -w +a-4-9-40-41-42-44-45-48-50-58-59-60-66-68-70 -warn-error +a-4-9-40-41-42-44-45-48-50-58-59-60-66-68-70)))
+ (release
+  (flags
+   (:standard -w +a-4-9-40-41-42-44-45-48-50-58-59-60-66-68-70 -warn-error +a-4-9-40-41-42-44-45-48-50-58-59-60-66-68-70))))
+
+(executable
+ (name bench)
+ (libraries occc unix))

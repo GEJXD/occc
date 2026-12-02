@@ -27,6 +27,10 @@
   regalloc
   emit
   tacky
+  cfg
+  ssa
+  sccp
+ gvn
   tacky_gen
   tacky_opt
   tacky_print

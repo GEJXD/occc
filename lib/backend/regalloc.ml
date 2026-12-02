@@ -14,6 +14,7 @@ end
 
 module NodeSet = Set.Make (Node)
 module StringMap = Map.Make (String)
+module IntSet = Set.Make (Int)
 
 
 let k = List.length allocatable_regs
@@ -230,23 +231,189 @@ let coalesce (ctx : Context.t) g arr =
   done;
   uf
 
-(* Use/def frequency per pseudo: cheap spill-cost estimate. *)
+(* Loop nesting depth per instruction, used to weight spill costs so values
+   live inside hot loops are spilled last. Mirrors Cfg's block / dominator /
+   natural-loop analysis at the assembly level (codegen keeps the TACKY
+   control-flow shape). *)
+let loop_depths arr =
+  let n = Array.length arr in
+  if n = 0 then [||]
+  else
+    let is_term = function Jmp _ | JmpCC _ | Ret -> true | _ -> false in
+    let starts = ref [] in
+    let cur = ref 0 in
+    for i = 1 to n - 1 do
+      if (match arr.(i) with Label _ -> true | _ -> false) || is_term arr.(i - 1)
+      then begin
+        starts := !cur :: !starts;
+        cur := i
+      end
+    done;
+    starts := !cur :: !starts;
+    let ranges =
+      let rec go acc = function
+        | [] -> List.rev acc
+        | [ s ] -> List.rev ((s, n - s) :: acc)
+        | s :: (s2 :: _ as rest) -> go ((s, s2 - s) :: acc) rest
+      in
+      go [] (List.rev !starts)
+    in
+    let nb = List.length ranges in
+    let block_of = Array.make n 0 in
+    let label_id = Hashtbl.create 16 in
+    let blocks =
+      Array.of_list
+        (List.mapi
+           (fun id (s, l) ->
+             (match arr.(s) with
+             | Label lb -> Hashtbl.replace label_id lb id
+             | _ -> ());
+             for i = s to s + l - 1 do
+               block_of.(i) <- id
+             done;
+             (s, l))
+           ranges)
+    in
+    let target l =
+      match Hashtbl.find_opt label_id l with Some j -> [ j ] | None -> []
+    in
+    let fall id = if id + 1 < nb then [ id + 1 ] else [] in
+    let succs =
+      Array.mapi
+        (fun id (s, l) ->
+          let raw =
+            match arr.(s + l - 1) with
+            | Jmp l -> target l
+            | JmpCC (_, l) -> target l @ fall id
+            | Ret -> []
+            | _ -> fall id
+          in
+          List.fold_left
+            (fun acc x -> if List.mem x acc then acc else acc @ [ x ])
+            [] raw)
+        blocks
+    in
+    let preds = Array.make nb [] in
+    Array.iteri
+      (fun id ss -> List.iter (fun j -> preds.(j) <- id :: preds.(j)) ss)
+      succs;
+    let po_num = Array.make nb (-1) in
+    let visited = Array.make nb false in
+    let counter = ref 0 in
+    let order = ref [] in
+    let stack = ref [ (0, false) ] in
+    visited.(0) <- true;
+    while !stack <> [] do
+      match !stack with
+      | [] -> ()
+      | (u, exp) :: rest ->
+          stack := rest;
+          if exp then begin
+            po_num.(u) <- !counter;
+            incr counter;
+            order := u :: !order
+          end
+          else begin
+            stack := (u, true) :: !stack;
+            List.iter
+              (fun v ->
+                if not visited.(v) then begin
+                  visited.(v) <- true;
+                  stack := (v, false) :: !stack
+                end)
+              succs.(u)
+          end
+    done;
+    let rpo = List.rev !order in
+    let idom = Array.make nb (-1) in
+    idom.(0) <- 0;
+    let rec intersect a b =
+      if a = b then a
+      else if po_num.(a) < po_num.(b) then intersect idom.(a) b
+      else intersect a idom.(b)
+    in
+    let changed = ref true in
+    while !changed do
+      changed := false;
+      List.iter
+        (fun b ->
+          if b <> 0 then
+            match List.filter (fun p -> idom.(p) <> -1) preds.(b) with
+            | [] -> ()
+            | p0 :: rest ->
+                let d = List.fold_left intersect p0 rest in
+                if idom.(b) <> d then begin
+                  idom.(b) <- d;
+                  changed := true
+                end)
+        rpo
+    done;
+    let dominates h x =
+      let rec up y =
+        if y = h then true
+        else if y = 0 || idom.(y) = -1 || idom.(y) = y then false
+        else up idom.(y)
+      in
+      idom.(x) <> -1 && up x
+    in
+    (* natural loops merged by header; a block's depth is the number of loops
+       containing it *)
+    let bodies = Hashtbl.create 4 in
+    for u = 0 to nb - 1 do
+      if idom.(u) <> -1 then
+        List.iter
+          (fun v ->
+            if dominates v u then begin
+              let body = ref (IntSet.singleton v) in
+              let stk = ref (if u = v then [] else [ u ]) in
+              if u <> v then body := IntSet.add u !body;
+              while !stk <> [] do
+                match !stk with
+                | [] -> ()
+                | m :: rest ->
+                    stk := rest;
+                    List.iter
+                      (fun p ->
+                        if not (IntSet.mem p !body) then begin
+                          body := IntSet.add p !body;
+                          stk := p :: !stk
+                        end)
+                      preds.(m)
+              done;
+              let prev =
+                try Hashtbl.find bodies v with Not_found -> IntSet.empty
+              in
+              Hashtbl.replace bodies v (IntSet.union prev !body)
+            end)
+          succs.(u)
+    done;
+    let depth_block = Array.make nb 0 in
+    Hashtbl.iter
+      (fun _ body ->
+        IntSet.iter (fun b -> depth_block.(b) <- depth_block.(b) + 1) body)
+      bodies;
+    Array.init n (fun i -> depth_block.(block_of.(i)))
+
+(* Use/def frequency per pseudo, weighted by 10^loop_depth so that spilling a
+   value used in a hot loop costs far more than spilling one used once. *)
 let spill_costs (ctx : Context.t) arr =
+  let depths = loop_depths arr in
   let tbl = Hashtbl.create 64 in
-  let bump n =
+  let bump i n =
     match n with
     | Node.Pseudo _ ->
+        let w = 10.0 ** float_of_int depths.(i) in
         Hashtbl.replace tbl n
-          (1 + try Hashtbl.find tbl n with Not_found -> 0)
+          (w +. try Hashtbl.find tbl n with Not_found -> 0.0)
     | Node.Hard _ -> ()
   in
-  Array.iter
-    (fun instr ->
+  Array.iteri
+    (fun i instr ->
       let uses, defs = uses_defs ctx instr in
-      List.iter bump uses;
-      List.iter bump defs)
+      List.iter (bump i) uses;
+      List.iter (bump i) defs)
     arr;
-  fun n -> float_of_int (try Hashtbl.find tbl n with Not_found -> 0)
+  fun n -> try Hashtbl.find tbl n with Not_found -> 0.0
 
 (* Briggs optimistic coloring: simplify low-degree nodes, optimistically
    remove high-degree ones, then select colors in reverse order. Nodes that

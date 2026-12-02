@@ -805,3 +805,21 @@ The suite compiles a corpus of C programs with `occc` in four modes
 (`-O0`/`-O1` x register allocation / stack) and with `gcc -O0`, then compares
 program output and exit status, plus unit tests for the lexer, constant
 evaluator, optimizer, and semantic diagnostics.
+
+## Benchmark
+
+```bash
+dune exec bench/bench.exe -- [trials]   # default 5 trials
+```
+
+Compiles a few representative kernels (tight loop, recursion, branch-heavy,
+array, nested loops) in `O0/regs`, `O1/regs`, `O1/ssa` (SSA + SCCP + GVN), and
+`gcc -O2` as a reference ceiling. Every mode is checked against gcc for
+correctness (the kernels return a checksum byte). Two metrics per mode:
+
+- **asm-insns** — static instruction count of the emitted assembly (deterministic);
+- **best-ms** — best-of-N wall-clock runtime, with speedup relative to `O0/regs`.
+
+Use it to see *when* an optimization pays: `-O1` is typically ~2x over `-O0`,
+while the SSA path is not a universal win (it can regress on array/recursion
+kernels). Add kernels to `bench/bench.ml` to probe specific passes.
