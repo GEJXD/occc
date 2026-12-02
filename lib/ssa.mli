@@ -12,4 +12,8 @@
 val construct :
   Context.t -> string list -> Tacky.instruction list -> Tacky.instruction list
 
+(** Remove unreachable blocks, simplify trivial phis, and discard unused
+    pure definitions while the body is still in SSA form. *)
+val cleanup : Context.t -> Tacky.instruction list -> Tacky.instruction list
+
 val destroy : Context.t -> Tacky.instruction list -> Tacky.instruction list

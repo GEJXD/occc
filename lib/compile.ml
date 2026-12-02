@@ -32,8 +32,10 @@ let run_codegen (ctx : Context.t) base tacky =
           (function
             | Tacky.Function f ->
                 let ssa =
-                  Gvn.optimize ctx
-                    (Sccp.optimize ctx (Ssa.construct ctx f.params f.body))
+                  Ssa.construct ctx f.params f.body
+                  |> Sccp.optimize ctx
+                  |> Gvn.optimize ctx
+                  |> Ssa.cleanup ctx
                 in
                 (match chan with
                 | Some c ->

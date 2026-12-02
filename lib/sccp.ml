@@ -3,9 +3,9 @@
    A single instruction worklist re-evaluates definitions when an operand's
    value changes or a new predecessor edge becomes executable; branch edges
    are marked executable only when the condition allows, so unreachable code
-   never contributes constants. After convergence, pure definitions proven
-   constant become Copy constant; the ordinary pipeline then folds uses and
-   prunes the dead branches. *)
+   never contributes constants. After convergence, rewrite pure definitions
+   and branches proven constant. SSA cleanup removes unreachable blocks and
+   repairs their former successors' phi inputs. *)
 
 open Tacky
 module IntSet = Set.Make (Int)
@@ -192,15 +192,17 @@ let optimize (ctx : Context.t) body =
           set d Overdefined
       | _ -> ()
     in
+    let taken branch c =
+      let zero = Int64.equal c 0L in
+      match branch with JumpIfZero _ -> zero | _ -> not zero
+    in
     let eval_edges (block : Cfg.block) = function
       | (JumpIfZero (v, l) | JumpIfNotZero (v, l)) as branch -> (
           match lv v with
           | Unknown -> ()
           | Overdefined -> List.iter (mark_edge block.id) block.succs
           | Const c ->
-              let zero = Int64.equal c 0L in
-              let taken = match branch with JumpIfZero _ -> zero | _ -> not zero in
-              if taken then
+              if taken branch c then
                 Option.iter (mark_edge block.id) (Cfg.block_of_label cfg l)
               else if block.id + 1 < nb then mark_edge block.id (block.id + 1))
       | _ -> List.iter (mark_edge block.id) block.succs
@@ -216,18 +218,24 @@ let optimize (ctx : Context.t) body =
         if i = block.start + block.len - 1 then eval_edges block arr.(i)
       end
     done;
-    (* rewrite pure definitions proven constant *)
-    Array.map
-      (fun ins ->
-        if is_pure ins then
-          match instr_dst ins with
-          | Some (Var d) -> (
-              match get d with
-              | Const c ->
-                  let t = type_of_val ctx.symbols (Var d) in
-                  Copy { src = Constant (Types.normalize t c, t); dst = Var d }
-              | _ -> ins)
-          | _ -> ins
-        else ins)
-      arr
-    |> Array.to_list
+    let rewrite_definition ins =
+      if is_pure ins then
+        match instr_dst ins with
+        | Some (Var d) -> (
+            match get d with
+            | Const c ->
+                let t = type_of_val ctx.symbols (Var d) in
+                Copy { src = Constant (Types.normalize t c, t); dst = Var d }
+            | _ -> ins)
+        | _ -> ins
+      else ins
+    in
+    Array.fold_right
+      (fun ins tail ->
+        match ins with
+        | (JumpIfZero (v, l) | JumpIfNotZero (v, l)) as branch -> (
+            match lv v with
+            | Const c -> if taken branch c then Jump l :: tail else tail
+            | _ -> branch :: tail)
+        | ins -> rewrite_definition ins :: tail)
+      arr []

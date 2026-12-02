@@ -2681,6 +2681,44 @@ let test_sccp _ =
          | _ -> false)
        opt)
 
+let test_ssa_cleanup _ =
+  let open Tacky in
+  let ctx = Context.create () in
+  List.iter (fun name -> Symbols.add_automatic_var ctx.symbols name ~t:Types.Int)
+    [ "input"; "computed"; "selected"; "unused"; "cond"; "invariant"; "dead"; "next" ];
+  Symbols.add_static_var ctx.symbols "published" ~t:Types.Int
+    ~init:Symbols.Tentative ~global:true;
+  let v name = Var name in
+  let zero = Constant (0L, Types.Int) and one = Constant (1L, Types.Int) in
+  let calc = Binary { op = Add; src1 = v "input"; src2 = one; dst = v "computed" } in
+  let body =
+    [ Label "entry"; JumpIfZero (one, "join");
+      Label "live"; calc; Jump "join";
+      Label "unreachable"; Copy { src = zero; dst = v "published" }; Jump "join";
+      Label "join";
+      Phi { dst = v "selected";
+        sources = [ ("entry", v "input"); ("live", v "computed"); ("unreachable", zero) ] };
+      Binary { op = Multiply; src1 = v "selected"; src2 = v "input"; dst = v "unused" };
+      Copy { src = v "selected"; dst = v "published" }; Return (Some (v "selected")) ]
+  in
+  let printer instructions = String.concat "\n" (List.map show_instruction instructions) in
+  assert_equal ~printer
+    [ Label "entry"; Label "live"; calc; Jump "join"; Label "join";
+      Copy { src = v "computed"; dst = v "published" }; Return (Some (v "computed")) ]
+    (body |> Sccp.optimize ctx |> Ssa.cleanup ctx);
+  let back = JumpIfNotZero (v "cond", "loop") in
+  let cycle =
+    [ Label "entry"; Jump "loop"; Label "loop";
+      Phi { dst = v "invariant"; sources = [ ("entry", v "input"); ("loop", v "invariant") ] };
+      Phi { dst = v "dead"; sources = [ ("entry", zero); ("loop", v "next") ] };
+      Binary { op = Add; src1 = v "dead"; src2 = one; dst = v "next" }; back;
+      Label "exit"; Return (Some (v "invariant")) ]
+  in
+  assert_equal ~printer
+    [ Label "entry"; Jump "loop"; Label "loop"; back;
+      Label "exit"; Return (Some (v "input")) ]
+    (Ssa.cleanup ctx cycle)
+
 let test_gvn _ =
   let open Tacky in
   let ctx : Context.t = Context.create () in
@@ -2806,6 +2844,7 @@ let () =
            "df" >:: test_df;
            "ssa" >:: test_ssa;
            "ssa_lower_edges" >:: test_ssa_lower_edges;
+           "ssa_cleanup" >:: test_ssa_cleanup;
            "sccp" >:: test_sccp;
            "gvn" >:: test_gvn;
            "ssa_roundtrip" >::: List.map ssa_test programs;

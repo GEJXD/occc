@@ -565,8 +565,8 @@ latch:      p = p + 步长*scale
 2. **phi 降级**：每个 phi 源 `v from L` 变成前驱 L 末尾的 `copy v → dst`；
    同一前驱的多个拷贝是**并行拷贝**，用临时量打破环（正确处理 swap）。
 
-`--ssa` 在优化前做 construct→**SCCP**→**GVN**→destroy 往返；`--ssa -d` 导出 `.debug.ssa.tacky`
-（能看到 phi 与 SCCP 折叠后的常量）。差分测试 `ssa_roundtrip` 对全部程序验证往返语义不变。
+`--ssa` 在优化前做 construct→**SCCP**→**GVN**→**SSA 清理**→destroy；`--ssa -d` 在销毁前导出
+`.debug.ssa.tacky`。差分测试 `ssa_roundtrip` 对程序语料验证往返语义。
 
 > **学习提示**：SSA 的精髓是“支配 frontier 决定 phi 放哪、支配树先序决定怎么重命名”。
 > 出 SSA 的坑在临界边和并行拷贝（swap）——这两处是往返正确性的关键。construct 与
@@ -596,8 +596,8 @@ meet：`Unknown ∧ x = x`；`Const a ∧ Const b = Const a`（a=b）否则 `Ove
    （复用 `Const_eval`，操作数先归一到公共类型）；Load/AddrOf/AddPtr/FunCall 置
    `Overdefined`；条件跳转按条件格值决定走哪条边（常量只走一条，`Overdefined` 两条都走）。
 4. 值变化则把使用点重新入队，迭代到不动点。
-5. **重写**：被证明为常量的**纯指令**定义改写成 `copy 常量 → dst`；副作用指令
-   （Store/FunCall/Load）不动。死分支留给销毁后的 `eliminate_unreachable` 清理。
+5. **重写**：把证明为常量的纯定义改为 `copy 常量 → dst`，常量条件跳转改为直跳或顺序执行。
+   `Ssa.cleanup` 随后按改写后的 CFG 删除不可达块，并同步后继 phi 的前驱。
 
 **两个正确性要点**：格值按**变量自身类型**归一（`int -1` 赋给 `unsigned` 要变成
 4294967295，否则零扩展会算错）；取址/静态变量是内存，可能被指针 store 改写，
@@ -630,6 +630,12 @@ CSE（`eliminate_redundant` 按操作数名字精确匹配），GVN 强在两点
 > **学习提示**：GVN 的精髓是「值编号把语法相等升级成语义相等」，而支配树作用域
 > 保证复用的定义在当前点一定可用。SSA + 支配树是它稀疏又正确的根基；SCCP 先把
 > 常量折叠掉，GVN 再吃掉剩下的跨块/交换律冗余，两者互补。
+
+### 5.17 SSA 清理（`--ssa`）
+
+`Ssa.cleanup` 在降级前修剪 CFG，把所有有效输入相同的 phi 替换为该值。回边上引用 phi
+自身的输入沿用上轮值，可以忽略。最后从返回、跳转、内存写、调用等存活指令出发沿定义链标记，
+删去未标记的纯 SSA 定义，包括整组无用的循环携带值。读取内存和可能陷阱的除法保留。
 
 ---
 
@@ -917,7 +923,7 @@ dune exec bin/main.exe -- --ssa -O1 -d foo.c  # 看 SSA + SCCP + GVN
 **优化**（`-O1`）：常量折叠、代数化简/强度削减、冗余转换消除、跨块拷贝/常量传播、
 CSE/冗余加载消除/store-to-load 转发、函数内联（带递归守卫）、聚合标量化、循环旋转、
 循环不变量外提（LICM）、归纳变量强度削减、跳转线程、不可达消除、死 store 消除。
-`--ssa` 另开 SSA 往返 + 稀疏条件常量传播（SCCP）+ 全局值编号（GVN）。
+`--ssa` 另开 SSA 往返、SCCP、GVN 和降级前的 CFG / 死代码清理。
 后端：magic 除法、lea 寻址、窥孔优化、图着色寄存器分配（循环加权 spill）。
 
 ---

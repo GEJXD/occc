@@ -302,6 +302,130 @@ let construct (ctx : Context.t) params body =
     done;
     !out
 
+(* ---- cleanup while definitions are still unique ---- *)
+
+let substitute_uses use = function
+  | Return v -> Return (Option.map use v)
+  | Unary { op; src; dst } -> Unary { op; src = use src; dst }
+  | Binary { op; src1; src2; dst } -> Binary { op; src1 = use src1; src2 = use src2; dst }
+  | Copy { src; dst } -> Copy { src = use src; dst }
+  | SignExtend { src; dst } -> SignExtend { src = use src; dst }
+  | ZeroExtend { src; dst } -> ZeroExtend { src = use src; dst }
+  | Truncate { src; dst } -> Truncate { src = use src; dst }
+  | Load { src; dst } -> Load { src = use src; dst }
+  | Store { src; dst } -> Store { src = use src; dst = use dst }
+  | AddPtr { ptr; index; scale; dst } -> AddPtr { ptr = use ptr; index = use index; scale; dst }
+  | FunCall { f; args; dst } -> FunCall { f = use f; args = List.map use args; dst }
+  | JumpIfZero (v, l) -> JumpIfZero (use v, l)
+  | JumpIfNotZero (v, l) -> JumpIfNotZero (use v, l)
+  | Phi { dst; sources } -> Phi { dst; sources = List.map (fun (l, v) -> (l, use v)) sources }
+  | (AddrOf _ | Jump _ | Label _) as ins -> ins
+
+let prune_cfg body =
+  let cfg = Cfg.build body in
+  let reachable id = cfg.idom.(id) <> -1 in
+  Array.fold_right
+    (fun (block : Cfg.block) tail ->
+      if not (reachable block.id) then tail
+      else
+        let predecessors = lazy (List.filter_map
+          (fun p -> if reachable p then cfg.blocks.(p).label else None)
+          block.preds)
+        in
+        let tail = ref tail in
+        for i = block.start + block.len - 1 downto block.start do
+          let ins =
+            match cfg.instrs.(i) with
+            | Phi { dst; sources } ->
+                let preds = Lazy.force predecessors in
+                Phi { dst; sources = List.filter (fun (l, _) -> List.mem l preds) sources }
+            | ins -> ins
+          in
+          tail := ins :: !tail
+        done;
+        !tail)
+    cfg.blocks []
+
+let simplify_phis ctx body =
+  let phis = List.filter_map (function
+    | Phi { dst = Var name; sources } -> Some (name, sources)
+    | _ -> None) body
+  in
+  let replacements = Hashtbl.create 16 in
+  let rec resolve = function
+    | Var name as original -> (
+        match Hashtbl.find_opt replacements name with
+        | Some src -> resolve src
+        | None -> original)
+    | constant -> constant
+  in
+  let rec common dst candidate = function
+    | [] -> candidate
+    | (_, src) :: rest ->
+        let src = resolve src in
+        if src = dst then common dst candidate rest
+        else
+          match candidate with
+          | None -> common dst (Some src) rest
+          | Some previous when previous = src -> common dst candidate rest
+          | Some _ -> None
+  in
+  let changed = ref true in
+  while !changed do
+    changed := false;
+    List.iter
+      (fun (name, sources) ->
+        if not (Hashtbl.mem replacements name) then
+          match common (Var name) None sources with
+          | Some src when (match src with Constant _ -> true | Var v -> renamable ctx [] v) ->
+              Hashtbl.add replacements name src;
+              changed := true
+          | _ -> ())
+      phis
+  done;
+  if Hashtbl.length replacements = 0 then body
+  else
+    List.filter_map (function
+      | Phi { dst = Var name; _ } when Hashtbl.mem replacements name -> None
+      | ins -> Some (substitute_uses resolve ins)) body
+
+let eliminate_dead_defs ctx body =
+  let arr = Array.of_list body in
+  let definitions = Hashtbl.create 64 in
+  let live = Array.make (Array.length arr) false in
+  let work = Queue.create () in
+  let mark i =
+    if not live.(i) then begin
+      live.(i) <- true;
+      Queue.push i work
+    end
+  in
+  let removable = function
+    | Binary { op = (Divide | Mod); _ } -> false
+    | Unary _ | Binary _ | Copy _ | SignExtend _ | ZeroExtend _ | Truncate _
+    | AddrOf _ | AddPtr _ | Phi _ -> true
+    | _ -> false
+  in
+  Array.iteri
+    (fun i ins ->
+      match instr_dst ins with
+      | Some (Var v) when removable ins && renamable ctx [] v ->
+          Hashtbl.replace definitions v i
+      | _ -> mark i)
+    arr;
+  while not (Queue.is_empty work) do
+    let ins = arr.(Queue.pop work) in
+    List.iter (fun v -> Option.iter mark (Hashtbl.find_opt definitions v)) (reads_of ins)
+  done;
+  let out = ref [] in
+  for i = Array.length arr - 1 downto 0 do
+    if live.(i) then out := arr.(i) :: !out
+  done;
+  !out
+
+let cleanup ctx body =
+  body |> prune_cfg |> simplify_phis ctx |> eliminate_dead_defs ctx
+
 (* ---- destruction (out of SSA) ---- *)
 
 let is_term = function
