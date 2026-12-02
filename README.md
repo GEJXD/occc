@@ -4,9 +4,6 @@
 
 This project is for learning compiler, it is not intended for compiling real C projects.
 
-For a detailed, pedagogical walkthrough of the implementation (in Chinese), see
-[INTERNALS.md](INTERNALS.md).
-
 ## supported features
 
 ### Type system
