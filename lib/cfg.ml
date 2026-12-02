@@ -133,7 +133,6 @@ let postorder blocks entry =
   let counter = ref 0 in
   let order = ref [] in
   let stack = ref [ (entry, false) ] in
-  visited.(entry) <- true;
   while !stack <> [] do
     match !stack with
     | [] -> ()
@@ -144,14 +143,12 @@ let postorder blocks entry =
           incr counter;
           order := u :: !order
         end
-        else begin
+        else if not visited.(u) then begin
+          (* A queued sibling may be reached along the current DFS path. *)
+          visited.(u) <- true;
           stack := (u, true) :: !stack;
           List.iter
-            (fun v ->
-              if not visited.(v) then begin
-                visited.(v) <- true;
-                stack := (v, false) :: !stack
-              end)
+            (fun v -> if not visited.(v) then stack := (v, false) :: !stack)
             blocks.(u).succs
         end
   done;
@@ -316,8 +313,7 @@ let build body =
     let blocks, _label_id = split_blocks instrs in
     let nb = Array.length blocks in
     let entry = 0 in
-    let po_num, po = postorder blocks entry in
-    let rpo = List.rev po in
+    let po_num, rpo = postorder blocks entry in
     let idom = dominators blocks entry rpo po_num in
     let dom_children = Array.make nb [] in
     Array.iteri

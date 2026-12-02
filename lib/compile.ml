@@ -33,6 +33,7 @@ let run_codegen (ctx : Context.t) base tacky =
             | Tacky.Function f ->
                 let ssa =
                   Ssa.construct ctx f.params f.body
+                  |> Value_range.optimize ctx
                   |> Sccp.optimize ctx
                   |> Gvn.optimize ctx
                   |> Ssa.cleanup ctx

@@ -2320,6 +2320,12 @@ let test_cfg _ =
   assert_equal ~msg:"straight idom" [| 0 |] straight.idom;
   assert_equal ~msg:"straight loops" [||] straight.loops;
   assert_equal ~msg:"straight depth" [| 0 |] straight.depth;
+  let bypass =
+    Cfg.build [ JumpIfZero (v "c", "end"); copy (c 1L) (v "x"); Jump "end";
+                Label "end"; Return (Some (c 0L)) ]
+  in
+  assert_equal ~msg:"reverse postorder visits the bypass predecessor before its join"
+    [ 0; 1; 2 ] bypass.rpo;
   (* diamond: merge is dominated by the entry, not by either arm *)
   let diamond =
     Cfg.build
@@ -2744,6 +2750,56 @@ let test_gvn _ =
   assert_equal ~msg:"redundant additions value-numbered to one" 1
     (List.length adds)
 
+let test_value_ranges _ =
+  let open Tacky in
+  let ctx = Context.create () in
+  List.iter (fun name -> Symbols.add_automatic_var ctx.symbols name ~t:Types.Int)
+    [ "i"; "next"; "loop_test"; "index"; "arg"; "nonnegative"; "positive"; "negative" ];
+  let v name = Var name in
+  let c n = Constant (Int64.of_int n, Types.Int) in
+  let op op a b dst = Binary { op; src1 = a; src2 = b; dst = v dst } in
+  let loop =
+    [ Label "entry"; Jump "head"; Label "head";
+      Phi { dst = v "i"; sources = [ ("entry", c 0); ("body", v "next") ] };
+      op LessThan (v "i") (c 1024) "loop_test";
+      JumpIfZero (v "loop_test", "exit"); Label "body";
+      op Add (v "i") (c 1) "next";
+      op Mod (v "next") (c 1024) "index";
+      Jump "head"; Label "exit"; Return (Some (v "i")) ]
+  in
+  assert_bool "counting-loop true edge proves the signed dividend nonnegative"
+    (List.mem (op BitAnd (v "next") (c 1023) "index") (Value_range.optimize ctx loop));
+  let branch =
+    [ Label "entry"; op GreaterOrEqual (v "arg") (c 0) "nonnegative";
+      JumpIfZero (v "nonnegative", "negative"); Label "positive";
+      op Mod (v "arg") (c 32) "positive"; Return (Some (v "positive"));
+      Label "negative"; op Mod (v "arg") (c 32) "negative"; Return (Some (v "negative")) ]
+  in
+  let opt = Value_range.optimize ctx branch in
+  assert_bool "nonnegative branch masks the dividend"
+    (List.mem (op BitAnd (v "arg") (c 31) "positive") opt);
+  assert_bool "negative branch keeps signed remainder"
+    (List.mem (op Mod (v "arg") (c 32) "negative") opt)
+
+let range_wrap_case =
+  ( "range_wrap",
+    {|
+int narrowed(int n) {
+    if (n >= 0) return (signed char)n % 16;
+    return n % 16;
+}
+long wrapped(unsigned n) {
+    if (n >= 4294967280U) return ((long)(n + 8U) - 100L) % 32L;
+    return -1L;
+}
+int main(void) {
+    int sum = 0;
+    for (int i = 0; i < 1024; i++) sum += (i + 1) % 1024;
+    return !(sum == 523776 && narrowed(129) == -15 && narrowed(-17) == -1
+             && wrapped(4294967295U) == -29L && wrapped(4294967280U) == 20L);
+}
+|} )
+
 let ssa_regressions =
   [ ( "fallthrough_phi",
       {|
@@ -2847,6 +2903,7 @@ let () =
            "ssa_cleanup" >:: test_ssa_cleanup;
            "sccp" >:: test_sccp;
            "gvn" >:: test_gvn;
+           "ssa_value_ranges" >::: [ "ir" >:: test_value_ranges; ssa_test range_wrap_case ];
            "ssa_roundtrip" >::: List.map ssa_test programs;
            "ssa_regressions" >::: List.map ssa_test ssa_regressions;
          ])

@@ -565,8 +565,8 @@ latch:      p = p + 步长*scale
 2. **phi 降级**：每个 phi 源 `v from L` 变成前驱 L 末尾的 `copy v → dst`；
    同一前驱的多个拷贝是**并行拷贝**，用临时量打破环（正确处理 swap）。
 
-`--ssa` 在优化前做 construct→**SCCP**→**GVN**→**SSA 清理**→destroy；`--ssa -d` 在销毁前导出
-`.debug.ssa.tacky`。差分测试 `ssa_roundtrip` 对程序语料验证往返语义。
+`--ssa` 在优化前做 construct→**值域传播**→**SCCP**→**GVN**→**SSA 清理**→destroy。
+`--ssa -d` 在销毁前导出 `.debug.ssa.tacky`，`ssa_roundtrip` 对程序语料验证语义。
 
 > **学习提示**：SSA 的精髓是“支配 frontier 决定 phi 放哪、支配树先序决定怎么重命名”。
 > 出 SSA 的坑在临界边和并行拷贝（swap）——这两处是往返正确性的关键。construct 与
@@ -636,6 +636,13 @@ CSE（`eliminate_redundant` 按操作数名字精确匹配），GVN 强在两点
 `Ssa.cleanup` 在降级前修剪 CFG，把所有有效输入相同的 phi 替换为该值。回边上引用 phi
 自身的输入沿用上轮值，可以忽略。最后从返回、跳转、内存写、调用等存活指令出发沿定义链标记，
 删去未标记的纯 SSA 定义，包括整组无用的循环携带值。读取内存和可能陷阱的除法保留。
+
+### 5.18 SSA 值域传播（`--ssa`）
+
+`Value_range.optimize` 在控制流边上传播整数区间。比较条件收窄对应分支上的区间，phi
+按前驱边取值，合流取覆盖所有区间的最小区间。循环回边上的区间加宽使分析收敛。
+算术或转换可能超出区间表示范围时，使用保守边界。证明被除数非负后，有符号的二次幂
+取模可变成掩码，例如 `array` 中循环体里的 `(i + 1) % 1024`。
 
 ---
 
@@ -923,7 +930,7 @@ dune exec bin/main.exe -- --ssa -O1 -d foo.c  # 看 SSA + SCCP + GVN
 **优化**（`-O1`）：常量折叠、代数化简/强度削减、冗余转换消除、跨块拷贝/常量传播、
 CSE/冗余加载消除/store-to-load 转发、函数内联（带递归守卫）、聚合标量化、循环旋转、
 循环不变量外提（LICM）、归纳变量强度削减、跳转线程、不可达消除、死 store 消除。
-`--ssa` 另开 SSA 往返、SCCP、GVN 和降级前的 CFG / 死代码清理。
+`--ssa` 另开 SSA 往返、值域传播、SCCP、GVN 和降级前的 CFG / 死代码清理。
 后端：magic 除法、lea 寻址、窥孔优化、图着色寄存器分配（循环加权 spill）。
 
 ---

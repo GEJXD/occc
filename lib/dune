@@ -29,6 +29,7 @@
   tacky
   cfg
   ssa
+  value_range
   sccp
  gvn
   tacky_gen
