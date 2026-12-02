@@ -1923,7 +1923,14 @@ let test_algebra _ =
     (simp (Binary { op = Divide; src1 = Var "u"; src2 = Constant (4L, Types.UInt); dst }));
   assert_equal
     [ Binary { op = BitAnd; src1 = Var "u"; src2 = Constant (7L, Types.UInt); dst } ]
-    (simp (Binary { op = Mod; src1 = Var "u"; src2 = Constant (8L, Types.UInt); dst }))
+    (simp (Binary { op = Mod; src1 = Var "u"; src2 = Constant (8L, Types.UInt); dst }));
+  let zero = Constant (0L, Types.UInt) in
+  List.iter (fun (op, swapped) ->
+    assert_equal
+      [ Binary { op = swapped; src1 = Var "u"; src2 = zero; dst } ]
+      (simp (Binary { op; src1 = zero; src2 = Var "u"; dst })))
+    [ (LessThan, GreaterThan); (LessOrEqual, GreaterOrEqual);
+      (GreaterThan, LessThan); (GreaterOrEqual, LessOrEqual) ]
 
 let test_propagation _ =
   let open Tacky in
@@ -2860,7 +2867,20 @@ int changing_factor(void) {
     }
     return sum;
 }
+unsigned counted(unsigned n, unsigned factor, unsigned count) {
+    unsigned total = 13U;
+    for (unsigned i = 0U; i < count; ++i) {
+        total ^= n * factor;
+        n -= 7U;
+    }
+    return total;
+}
 int main(void) {
+    unsigned counts[2] = {0U, 1U};
+    for (int i = 0; i < 2; ++i) {
+        unsigned expected = i == 0 ? 13U : 1542U;
+        if (counted(91U, 17U, counts[i]) != expected) return 1;
+    }
     return !(nested(1) == 108 && nested(8) == 0 && wrapping(3U) == 9U
              && changing_factor() == 52);
 }

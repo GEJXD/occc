@@ -41,6 +41,13 @@ let invert_comparison = function
   | GreaterOrEqual -> LessThan
   | op -> op
 
+let swap_comparison = function
+  | LessThan -> GreaterThan
+  | LessOrEqual -> GreaterOrEqual
+  | GreaterThan -> LessThan
+  | GreaterOrEqual -> LessOrEqual
+  | op -> op
+
 let is_comparison = function
   | Equal | NotEqual | LessThan | LessOrEqual | GreaterThan | GreaterOrEqual ->
       true
@@ -216,13 +223,9 @@ let simplify_instruction (ctx : Context.t) prev instr =
       | (NotEqual | LessThan | GreaterThan), Var a, Var b when a = b ->
           [ Copy { src = Constant (0L, Types.Int); dst } ]
       (* keep constants on the right so codegen emits cmp $imm, reg *)
-      | (Equal | NotEqual), Constant _, _ ->
-          [ Binary { op; src1 = src2; src2 = src1; dst } ]
-      | (LessThan | LessOrEqual | GreaterThan | GreaterOrEqual), Constant _, _ ->
-          [
-            Binary
-              { op = invert_comparison op; src1 = src2; src2 = src1; dst };
-          ]
+      | (Equal | NotEqual | LessThan | LessOrEqual | GreaterThan | GreaterOrEqual),
+        Constant _, Var _ ->
+          [ Binary { op = swap_comparison op; src1 = src2; src2 = src1; dst } ]
       | _ -> [ instr ])
   | Unary { op = Not; src = Var s; dst } -> (
       (* ! applied to a comparison result: invert the comparison instead *)
