@@ -809,10 +809,9 @@ evaluator, optimizer, and semantic diagnostics.
 dune exec bench/bench.exe -- [trials]   # default 5 trials
 ```
 
-Compiles a few representative kernels (tight loop, recursion, branch-heavy,
-array, nested loops) in `O0/regs`, `O1/regs`, `O1/ssa` (SSA + SCCP + GVN), and
-`gcc -O2` as a reference ceiling. Every mode is checked against gcc for
-correctness (the kernels return a checksum byte). Two metrics per mode:
+The benchmark compares `O0/regs`, `O1/regs`, `O1/ssa` (`-O1 --ssa`), and
+`gcc -O2`. Each kernel returns a checksum byte, and the harness compares
+the exit status from each occc mode with GCC's. It reports two metrics:
 
 - **asm-insns** — static instruction count of the emitted assembly (deterministic);
 - **best-ms** — best-of-N wall-clock runtime, with speedup relative to `O0/regs`.
@@ -821,3 +820,43 @@ Compare `O1/regs` and `O1/ssa` to measure the additional effect of SSA.
 `sccp_loop_flag` and `sccp_fixed_divisor` exercise loop-carried constants.
 `gvn_commuted_division` exercises reuse of a division across basic blocks
 when its numerator is written with reversed XOR operands.
+
+### Measured performance
+
+Both compiler revisions ran the same eight kernels on an Intel i9-11980HK,
+pinned to one logical CPU, with GCC 16.2.1 as the reference. Times are the
+median of three rounds, taking the fastest of ten process runs per round.
+All checksums matched GCC's. **Before** is `ddc637ae22`; **after** is
+`1dcaf43198`.
+
+| Kernel | Before `O1/ssa` (ms) | After `O1/regs` (ms) | After `O1/ssa` (ms) | `gcc -O2` (ms) |
+|---|---:|---:|---:|---:|
+| `loop_sum` | 9.03 | 8.96 | 9.31 | 7.37 |
+| `fib` | 2.88 | 2.85 | 2.88 | 1.13 |
+| `collatz` | 23.29 | 23.02 | 23.21 | 10.43 |
+| `array` | 10.05 | 10.09 | 7.91 | 4.71 |
+| `nested` | 9.42 | 9.41 | 9.31 | 7.78 |
+| `sccp_loop_flag` | 4.13 | 5.24 | 4.06 | 3.49 |
+| `sccp_fixed_divisor` | 31.28 | 41.21 | 31.28 | 29.24 |
+| `gvn_commuted_division` | 27.20 | 40.81 | 27.19 | 26.93 |
+
+`array` had the largest gain: the new SSA pipeline cut its runtime by 21.3%.
+`loop_sum` took 3.1% longer, and the other six kernels changed by less than 2%.
+GCC was faster on all eight, with the smallest gap on `gvn_commuted_division`
+and the largest on `fib`.
+
+### Individual pass impact
+
+These are separate measurements using the same timing method. One pass at a
+time was disabled in a temporary build; `adjacent access` and `branch join`
+are standalone probes. For SSA cleanup, SCCP's branch rewriting was also
+disabled to keep phi predecessors consistent.
+
+| Pass | Workload | Off (ms) | On (ms) | `gcc -O2` (ms) | Observed change |
+|---|---|---:|---:|---:|---|
+| Value range propagation | `array` | 9.94 | 7.81 | 4.63 | Proves `i + 1` nonnegative and replaces `% 1024` with `& 1023`. |
+| Scalar induction reduction | `nested` | 9.32 | 9.21 | 7.75 | Replaces the inner-loop multiply with an addition. |
+| Scalar induction reduction | `loop_sum` | 8.91 | 9.22 | 7.29 | Replaces a cheap `lea` and adds a loop-carried update. |
+| Byte-range alias analysis | Adjacent access | 6.76 | 6.76 | 6.77 | Removes one load per iteration without a measurable runtime change. |
+| Partial redundancy elimination | Branch join | 9.94 | 9.24 | 6.57 | Reduces the reuse path from four multiplies to two. |
+| SSA cleanup | `sccp_loop_flag` | 4.16 | 4.03 | 3.51 | Removes one phi before lowering, but produces identical assembly; the timing difference is noise. |
